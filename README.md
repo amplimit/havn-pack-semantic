@@ -47,8 +47,8 @@ Arguments: `--model <dir>` (default `/usr/share/havn/semantic/model`), `--thread
 
 ## What it keeps, and who sees what
 
-- **The index** is in the agent's workspace, under `.havn/semantic/`: `workspace.idx` and `chats.idx`. It is kept up to date in the background and before each search: files by their size and modification time, chats by each chat's last turn (a chat deleted, or with turns deleted, is indexed again). New files and chats are indexed small and newest first, so a search soon after install finds notes before a large log is done; a search made while some is left says so.
-- **The chats index is encrypted** (XChaCha20-Poly1305) with a key the agent's runtime keeps for this server in the agent's database, out of the reach of its tools: the agent's `shell` can read the file, not the chats in it. Its vectors are encrypted too, as text can be recovered from a vector.
+- **The index** is in the agent's workspace, under `.havn/semantic/`: `workspace.idx` and `chats.idx`. It is kept up to date in the background, and each search looks first: a file deleted or a chat deleted is taken out at once, a chat renamed renamed; a file changed (by its size and modification time) or a chat with new turns is queued, and indexed before older work; a chat with turns deleted is indexed again from its first. A search indexes for up to ten seconds before it answers, so what was just said or written is found, and says when some is left: the first indexing goes on in the background, small files and the newest chats first. If the index cannot be read (written over, cut short, or of another key), it is made again.
+- **The chats index is encrypted** (XChaCha20-Poly1305) with a key the agent's runtime keeps for this server in the agent's database, out of the reach of its tools: the agent's `shell` can read the file, not the chats in it. Its vectors are encrypted too, as text can be recovered from a vector. The key is the server's by its name: an entry renamed gets a new key, and its index is made again.
 - **The chats** come from the runtime over a descriptor of the server's own, which no tool or other server has. They are the owner's chats that `conversation_search` searches for the owner (groups and webhooks aside), the person's and the agent's turns.
 - **Who searches them:** Havn offers `search_chats` only in a turn that answers the owner's own message outside a group, never in a scheduled run, a heartbeat or another agent's query. Strangers and groups keep core's keyword search of their own chats.
 - **The workspace index** is not encrypted: the workspace is readable by the agent's tools already. Files under directories whose name starts with a dot, `node_modules`, `target`, `__pycache__`, `venv`, `dist` and `build`, files over 1 MiB and files that are not UTF-8 text are left out; 20,000 files at most.
@@ -56,7 +56,7 @@ Arguments: `--model <dir>` (default `/usr/share/havn/semantic/model`), `--thread
 ## What it costs
 
 - **Memory:** the model is loaded when there is something to embed and let go after ten minutes with none. Loaded, a server takes about 750 MB, and about 1.2 GB for a moment while it loads. Two servers of one agent take that twice while both are loaded; several agents, that many times. Size the host for the agents that search at once.
-- **CPU:** indexing embeds about 5 to 10 pieces of text a second on four threads of a small VPS (a piece is up to 480 characters). The first indexing of a large workspace or history takes minutes; after that, only what changed.
+- **CPU:** indexing embeds about 7 pieces of text a second on two threads of a 4-vCPU VPS (a piece is up to 480 characters). The first indexing takes minutes for a few thousand pieces, and hours for a workspace of thousands of large files; after that, only what changed.
 - **Threads:** each server runs the threads it computes on and two of its own. An agent's `resource_limits.pids_max` (64 by default) counts them: with both servers and many tools at once, raise it to 128.
 - **Disk:** about 1 KB of index a piece, plus its text.
 
@@ -83,7 +83,7 @@ cargo test
 HAVN_SEMANTIC_MODEL=/usr/share/havn/semantic/model cargo test -- --ignored
 ```
 
-`HAVN_SEMANTIC_DEBUG=1` writes what each search weighed, and the memory the model takes, to stderr (the agent's log).
+`HAVN_SEMANTIC_DEBUG=1` writes, to stderr (the agent's log), where the nearest records of each search are and how near, not what they say, and the memory the model takes.
 
 ## Licence
 

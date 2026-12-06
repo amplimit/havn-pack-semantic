@@ -26,6 +26,12 @@ pub enum Role {
     Passage,
 }
 
+/// What makes vectors of texts.
+pub trait Embedder: Send {
+    /// The unit vectors of `texts`, in order, of [`DIMENSIONS`] each.
+    fn embed(&self, texts: &[&str], role: Role) -> Result<Vec<Vec<f32>>>;
+}
+
 pub struct Model {
     tokenizer: Tokenizer,
     bert: BertModel,
@@ -71,9 +77,10 @@ impl Model {
         let bert = BertModel::load(weights, &config).context("loading the model")?;
         Ok(Self { tokenizer, bert })
     }
+}
 
-    /// The unit vectors of `texts`, in order.
-    pub fn embed(&self, texts: &[&str], role: Role) -> Result<Vec<Vec<f32>>> {
+impl Embedder for Model {
+    fn embed(&self, texts: &[&str], role: Role) -> Result<Vec<Vec<f32>>> {
         let prefix = match role {
             Role::Query => "query: ",
             Role::Passage => "passage: ",
@@ -178,5 +185,9 @@ mod tests {
         let near = similarity(&question[0], &quantize(&passages[0]));
         let far = similarity(&question[0], &quantize(&passages[1]));
         assert!(near > far, "{near} > {far}");
+        assert!(
+            near >= crate::index::MEANING_FLOOR,
+            "{near}: the answer clears the floor a result by meaning alone must"
+        );
     }
 }

@@ -1,36 +1,52 @@
 //! What there is to index, and what changed since: the owner's chats,
 //! asked of the agent's runtime over the descriptor it gives this server,
-//! or the workspace's text files.
+//! or the workspace's text files. A change names a source; its text is
+//! read only when it is indexed.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::fd::FromRawFd as _;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::index::{Place, Source};
-use crate::text;
+use crate::index::Source;
 
 /// A change to the index.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Change {
     /// A source gone, or to be indexed again from its start.
     Remove(String),
     /// A chat named otherwise.
     Retitle { source: String, title: String },
-    /// Pieces of a source to add, and what the index then knows of it.
-    Add {
+    /// A source to index: a file as it is now (`stamp`), or a chat's turns
+    /// after those the index has.
+    Index {
         source: String,
-        known: Source,
-        pieces: Vec<(Place, String)>,
+        stamp: String,
+        title: String,
     },
 }
 
-/// Turns asked for at once.
-const PAGE: u64 = 500;
+/// A turn of a chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub id: String,
+    pub time: String,
+    pub role: String,
+    pub text: String,
+}
+
+/// Turns asked for at once: a page is indexed whole, so a small one keeps
+/// a search from waiting on it long.
+pub const PAGE: usize = 50;
+
+/// How long the runtime may take to answer.
+const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 
 /// Files of the workspace looked at, at most, and their size.
 const MOST_FILES: usize = 20_000;
@@ -55,12 +71,20 @@ pub struct Chats {
 impl Chats {
     pub fn open() -> Result<Self> {
         let fd: i32 = std::env::var("HAVN_CHATS_FD")
-            .context("HAVN_CHATS_FD is not set: give this server the owner's chats (`chats: true` in the agent's MCP settings)")?
+            .context("HAVN_CHATS_FD is not set: give this server the owner's chats (`chats: true` in the agent's own MCP settings)")?
             .parse()
             .context("HAVN_CHATS_FD is not a descriptor")?;
         // SAFETY: the runtime started this process with that descriptor
         // open, one end of a socket pair, which nothing else in it owns.
         let writer = unsafe { UnixStream::from_raw_fd(fd) };
+        // Not handed on to any process this one might start.
+        // SAFETY: fcntl on a descriptor this process owns.
+        unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        Self::over(writer)
+    }
+
+    fn over(writer: UnixStream) -> Result<Self> {
+        writer.set_read_timeout(Some(ANSWER_WITHIN))?;
         let reader = BufReader::new(writer.try_clone()?);
         Ok(Self { reader, writer })
     }
@@ -88,28 +112,26 @@ impl Chats {
             .map_err(|_| anyhow!("the key is not 32 bytes"))
     }
 
-    /// What changed in the owner's chats since `known`.
+    /// What changed in the owner's chats since `known`, the newest chats
+    /// first.
     pub fn changes(&mut self, known: &BTreeMap<String, Source>) -> Result<Vec<Change>> {
         let answer = self.ask(&json!({"op": "chats"}))?;
         let chats = answer["chats"].as_array().cloned().unwrap_or_default();
-        let mut changes = Vec::new();
         let listed: HashSet<&str> = chats.iter().filter_map(|c| c["id"].as_str()).collect();
-        changes.extend(
-            known
-                .keys()
-                .filter(|id| !listed.contains(id.as_str()))
-                .map(|id| Change::Remove(id.clone())),
-        );
-        // The newest chats first: what was said lately is searchable soonest.
+        let mut changes: Vec<Change> = known
+            .keys()
+            .filter(|id| !listed.contains(id.as_str()))
+            .map(|id| Change::Remove(id.clone()))
+            .collect();
         for chat in chats.iter().rev() {
             let (Some(id), Some(turns)) = (chat["id"].as_str(), chat["turns"].as_u64()) else {
                 continue;
             };
             let title = chat["title"].as_str().unwrap_or_default().to_string();
             let last = chat["last"].as_str().unwrap_or_default();
-            let mut from = known.get(id).cloned().unwrap_or_default();
-            if from.stamp == last && from.count == turns {
-                if known.contains_key(id) && from.title != title {
+            let had = known.get(id).cloned().unwrap_or_default();
+            if had.stamp == last && had.count == turns {
+                if known.contains_key(id) && had.title != title {
                     changes.push(Change::Retitle {
                         source: id.into(),
                         title,
@@ -117,61 +139,43 @@ impl Chats {
                 }
                 continue;
             }
-            // Fewer turns than indexed: some were deleted. Index it again.
-            if turns < from.count || (turns == from.count && from.stamp != last) {
+            // Fewer turns than indexed, or as many ending elsewhere: some
+            // were deleted. Indexed again from its first.
+            if turns < had.count || (turns == had.count && had.stamp != last) {
                 changes.push(Change::Remove(id.into()));
-                from = Source::default();
             }
-            loop {
-                let mut request = json!({"op": "turns", "chat": id, "limit": PAGE});
-                if !from.stamp.is_empty() {
-                    request["after"] = json!(from.stamp);
-                }
-                let page = self.ask(&request)?;
-                let page = page["turns"].as_array().cloned().unwrap_or_default();
-                if page.is_empty() {
-                    break;
-                }
-                let mut pieces = Vec::new();
-                for turn in &page {
-                    let (turn_id, time, role, said) = (
-                        turn["id"].as_str().unwrap_or_default(),
-                        turn["time"].as_str().unwrap_or_default(),
-                        turn["role"].as_str().unwrap_or_default(),
-                        turn["text"].as_str().unwrap_or_default(),
-                    );
-                    for (_, _, piece) in text::pieces(said) {
-                        pieces.push((
-                            Place::Turn {
-                                chat: id.into(),
-                                turn: turn_id.into(),
-                                time: time.into(),
-                                role: role.into(),
-                            },
-                            piece,
-                        ));
-                    }
-                }
-                from = Source {
-                    stamp: page
-                        .last()
-                        .and_then(|t| t["id"].as_str())
-                        .unwrap_or_default()
-                        .into(),
-                    count: from.count + page.len() as u64,
-                    title: title.clone(),
-                };
-                changes.push(Change::Add {
-                    source: id.into(),
-                    known: from.clone(),
-                    pieces,
-                });
-                if from.stamp == last {
-                    break;
-                }
-            }
+            changes.push(Change::Index {
+                source: id.into(),
+                stamp: String::new(),
+                title,
+            });
         }
         Ok(changes)
+    }
+
+    /// Chat `chat`'s turns after turn `after` (from its first when empty),
+    /// oldest first, [`PAGE`] at most.
+    pub fn page(&mut self, chat: &str, after: &str) -> Result<Vec<Turn>> {
+        let mut request = json!({"op": "turns", "chat": chat, "limit": PAGE});
+        if !after.is_empty() {
+            request["after"] = json!(after);
+        }
+        let answer = self.ask(&request)?;
+        let mut turns = Vec::new();
+        for turn in answer["turns"].as_array().cloned().unwrap_or_default() {
+            let text = |key: &str| turn[key].as_str().unwrap_or_default().to_string();
+            let id = text("id");
+            if id.is_empty() {
+                bail!("the runtime gave a turn without an id");
+            }
+            turns.push(Turn {
+                id,
+                time: text("time"),
+                role: text("role"),
+                text: text("text"),
+            });
+        }
+        Ok(turns)
     }
 }
 
@@ -185,72 +189,56 @@ impl Files {
         Self { root }
     }
 
-    /// What changed in the files since `known`: a file changed is taken
-    /// out and added again; one that is not text is known with no pieces,
-    /// so it is not read again until it changes.
+    /// What changed in the files since `known`, the smallest first: notes
+    /// are searchable before a large log is indexed.
     pub fn changes(&self, known: &BTreeMap<String, Source>) -> Vec<Change> {
         let mut found = Vec::new();
         walk(&self.root, &self.root, &mut found);
-        // The smallest first: notes are searchable before a large log is
-        // indexed.
-        found.sort_by_key(|(_, stamp)| {
-            stamp
-                .split(':')
-                .next()
-                .and_then(|size| size.parse::<u64>().ok())
-                .unwrap_or(u64::MAX)
-        });
-        let mut changes = Vec::new();
-        let seen: HashSet<&str> = found.iter().map(|(path, _)| path.as_str()).collect();
-        changes.extend(
-            known
-                .keys()
-                .filter(|path| !seen.contains(path.as_str()))
-                .map(|path| Change::Remove(path.clone())),
-        );
-        for (path, stamp) in &found {
-            if known.get(path).is_some_and(|k| &k.stamp == stamp) {
+        found.sort_by_key(|(_, size, _)| *size);
+        let seen: HashSet<&str> = found.iter().map(|(path, _, _)| path.as_str()).collect();
+        let mut changes: Vec<Change> = known
+            .keys()
+            .filter(|path| !seen.contains(path.as_str()))
+            .map(|path| Change::Remove(path.clone()))
+            .collect();
+        for (path, _, stamp) in found {
+            if known.get(&path).is_some_and(|k| k.stamp == stamp) {
                 continue;
             }
-            if known.contains_key(path) {
-                changes.push(Change::Remove(path.clone()));
-            }
-            let pieces = std::fs::read(self.root.join(path))
-                .ok()
-                .filter(|bytes| !bytes.contains(&0))
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .map(|text| {
-                    text::pieces(&text)
-                        .into_iter()
-                        .map(|(from, to, piece)| {
-                            (
-                                Place::Lines {
-                                    path: path.clone(),
-                                    from: u32::try_from(from).unwrap_or(u32::MAX),
-                                    to: u32::try_from(to).unwrap_or(u32::MAX),
-                                },
-                                piece,
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            changes.push(Change::Add {
-                source: path.clone(),
-                known: Source {
-                    stamp: stamp.clone(),
-                    ..Source::default()
-                },
-                pieces,
+            changes.push(Change::Index {
+                source: path,
+                stamp,
+                title: String::new(),
             });
         }
         changes
     }
+
+    /// The text of file `path` of the workspace; none when it is not a
+    /// regular file (a link put in its place is not followed, a pipe not
+    /// waited on), is larger than [`MOST_BYTES`], or is not UTF-8 text.
+    pub fn read(&self, path: &str) -> Option<String> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.root.join(path))
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MOST_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MOST_BYTES + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > MOST_BYTES || bytes.contains(&0) {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    }
 }
 
-/// The files under `dir` (paths relative to `root`) and each one's size and
-/// modification time; links are not followed.
-fn walk(root: &Path, dir: &Path, found: &mut Vec<(String, String)>) {
+/// The files under `dir` (paths relative to `root`), each with its size
+/// and a stamp of its size and modification time; links are not followed.
+fn walk(root: &Path, dir: &Path, found: &mut Vec<(String, u64, String)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -281,6 +269,7 @@ fn walk(root: &Path, dir: &Path, found: &mut Vec<(String, String)>) {
             if let Ok(path) = entry.path().strip_prefix(root) {
                 found.push((
                     path.to_string_lossy().into_owned(),
+                    meta.len(),
                     format!("{}:{modified}", meta.len()),
                 ));
             }
@@ -288,60 +277,25 @@ fn walk(root: &Path, dir: &Path, found: &mut Vec<(String, String)>) {
     }
 }
 
+/// A runtime that answers `chats`, `turns` and `key` as the agent's does,
+/// from chats and turns a test changes as it goes.
 #[cfg(test)]
-mod tests {
+pub mod testing {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
-    #[test]
-    fn files_changed_gone_and_not_text() {
-        let dir = tempfile::tempdir().expect("dir");
-        let root = dir.path();
-        std::fs::write(root.join("notes.md"), "Kestrel moved to Neon\n").expect("write");
-        std::fs::create_dir_all(root.join(".havn/semantic")).expect("dir");
-        std::fs::write(root.join(".havn/semantic/x.idx"), "index").expect("write");
-        std::fs::create_dir_all(root.join("node_modules/a")).expect("dir");
-        std::fs::write(root.join("node_modules/a/i.js"), "x").expect("write");
-        std::fs::write(root.join("photo.jpg"), [0xff, 0xd8, 0x00, 0x10]).expect("write");
-        let files = Files::new(root.to_path_buf());
+    /// A chat: its id, title and turns (id, text).
+    pub type Chat = (String, String, Vec<(String, String)>);
 
-        let changes = files.changes(&BTreeMap::new());
-        let mut known = BTreeMap::new();
-        let mut added = Vec::new();
-        for change in changes {
-            let Change::Add {
-                source,
-                known: k,
-                pieces,
-            } = change
-            else {
-                panic!("only additions at first: {change:?}");
-            };
-            added.push((source.clone(), pieces.len()));
-            known.insert(source, k);
-        }
-        added.sort();
-        assert_eq!(
-            added,
-            [("notes.md".to_string(), 1), ("photo.jpg".to_string(), 0)]
-        );
-
-        assert!(files.changes(&known).is_empty(), "nothing changed");
-
-        std::fs::write(root.join("notes.md"), "Kestrel moved to Neon, then back\n").expect("write");
-        std::fs::remove_file(root.join("photo.jpg")).expect("remove");
-        let changes = files.changes(&known);
-        assert!(changes.contains(&Change::Remove("photo.jpg".into())));
-        assert!(changes.contains(&Change::Remove("notes.md".into())));
-        assert!(
-            changes
-                .iter()
-                .any(|c| matches!(c, Change::Add { source, .. } if source == "notes.md"))
-        );
+    #[derive(Default)]
+    pub struct Runtime {
+        pub chats: Vec<Chat>,
+        /// Answer every request with this error.
+        pub failing: Option<String>,
     }
 
-    /// A runtime that answers `chats` and `turns` from a list, as the
-    /// agent's does.
-    fn runtime(chats: Value, turns: Vec<Value>) -> Chats {
+    pub fn runtime(state: Arc<Mutex<Runtime>>) -> Chats {
         let (ours, theirs) = UnixStream::pair().expect("pair");
         std::thread::spawn(move || {
             let mut reader = BufReader::new(theirs.try_clone().expect("clone"));
@@ -350,48 +304,127 @@ mod tests {
             while reader.read_line(&mut line).unwrap_or(0) > 0 {
                 let request: Value = serde_json::from_str(&line).expect("request");
                 line.clear();
-                let answer = match request["op"].as_str() {
-                    Some("chats") => json!({"chats": chats}),
-                    Some("turns") => {
-                        let after = request["after"].as_str().unwrap_or("");
-                        let limit = request["limit"].as_u64().unwrap_or(100) as usize;
-                        let page: Vec<&Value> = turns
-                            .iter()
-                            .filter(|t| t["chat"] == request["chat"])
-                            .filter(|t| t["id"].as_str().unwrap_or("") > after)
-                            .take(limit)
-                            .collect();
-                        json!({"turns": page})
+                let state = state.lock().expect("state");
+                let answer = if let Some(error) = &state.failing {
+                    json!({"error": error})
+                } else {
+                    match request["op"].as_str() {
+                        Some("chats") => {
+                            json!({"chats": state.chats.iter().map(|(id, title, turns)| json!({
+                            "id": id, "title": title, "turns": turns.len(),
+                            "last": turns.last().map(|t| t.0.clone()),
+                        })).collect::<Vec<_>>()})
+                        }
+                        Some("turns") => {
+                            let after = request["after"].as_str().unwrap_or("");
+                            let limit = request["limit"].as_u64().unwrap_or(100) as usize;
+                            let page: Vec<Value> = state
+                                .chats
+                                .iter()
+                                .filter(|c| c.0 == request["chat"].as_str().unwrap_or(""))
+                                .flat_map(|c| c.2.iter())
+                                .filter(|t| after.is_empty() || t.0.as_str() > after)
+                                .take(limit)
+                                .map(|(id, text)| json!({"id": id, "time": "2026-12-01T10:00:00Z", "role": "user", "text": text}))
+                                .collect();
+                            json!({"turns": page})
+                        }
+                        _ => json!({"key": "07".repeat(32)}),
                     }
-                    _ => json!({"key": "07".repeat(32)}),
                 };
-                writer
-                    .write_all(format!("{answer}\n").as_bytes())
-                    .expect("answer");
+                drop(state);
+                if writer.write_all(format!("{answer}\n").as_bytes()).is_err() {
+                    return;
+                }
             }
         });
-        Chats {
-            reader: BufReader::new(ours.try_clone().expect("clone")),
-            writer: ours,
-        }
+        Chats::over(ours).expect("chats")
     }
+}
 
-    fn turn(chat: &str, id: &str, text: &str) -> Value {
-        json!({"chat": chat, "id": id, "time": "2026-12-01T10:00:00Z", "role": "user", "text": text})
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::testing::{Runtime, runtime};
+    use super::*;
+
+    #[test]
+    fn files_changed_gone_and_read() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        std::fs::write(root.join("notes.md"), "Kestrel moved to Neon\n").expect("write");
+        std::fs::write(root.join("big.txt"), "x".repeat(4000)).expect("write");
+        std::fs::create_dir_all(root.join(".havn/semantic")).expect("dir");
+        std::fs::write(root.join(".havn/semantic/x.idx"), "index").expect("write");
+        std::fs::create_dir_all(root.join("node_modules/a")).expect("dir");
+        std::fs::write(root.join("node_modules/a/i.js"), "x").expect("write");
+        std::fs::write(root.join("photo.jpg"), [0xff, 0xd8, 0x00, 0x10]).expect("write");
+        std::os::unix::fs::symlink("/etc/hostname", root.join("link.txt")).expect("link");
+        let files = Files::new(root.to_path_buf());
+
+        let changes = files.changes(&BTreeMap::new());
+        let sources: Vec<&str> = changes
+            .iter()
+            .map(|c| match c {
+                Change::Index { source, .. } => source.as_str(),
+                other => panic!("only files to index at first: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            sources,
+            ["photo.jpg", "notes.md", "big.txt"],
+            "smallest first, no link"
+        );
+        assert_eq!(
+            files.read("notes.md").as_deref(),
+            Some("Kestrel moved to Neon\n")
+        );
+        assert_eq!(files.read("photo.jpg"), None, "not text");
+        assert_eq!(files.read("link.txt"), None, "a link is not followed");
+
+        let known: BTreeMap<String, Source> = changes
+            .into_iter()
+            .map(|c| match c {
+                Change::Index { source, stamp, .. } => (
+                    source,
+                    Source {
+                        stamp,
+                        ..Source::default()
+                    },
+                ),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert!(files.changes(&known).is_empty(), "nothing changed");
+
+        std::fs::write(root.join("notes.md"), "Kestrel moved to Neon, then back\n").expect("write");
+        std::fs::remove_file(root.join("photo.jpg")).expect("remove");
+        let changes = files.changes(&known);
+        assert!(changes.contains(&Change::Remove("photo.jpg".into())));
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, Change::Index { source, .. } if source == "notes.md"))
+        );
+        assert_eq!(changes.len(), 2, "{changes:?}");
     }
 
     #[test]
-    fn chats_new_turns_retitled_and_gone() {
-        let turns = vec![
-            turn("c1", "t1", "where was the trip"),
-            turn("c1", "t2", "Rotterdam"),
-            turn("c2", "t3", "call mum"),
-        ];
-        let chats = json!([
-            {"id": "c1", "title": "trip", "turns": 2, "last": "t2"},
-            {"id": "c2", "title": "", "turns": 1, "last": "t3"},
-        ]);
-        let mut feed = runtime(chats, turns);
+    fn chats_new_retitled_gone_and_with_turns_deleted() {
+        let turns = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| ((*id).to_string(), format!("turn {id}")))
+                .collect::<Vec<_>>()
+        };
+        let state = Arc::new(Mutex::new(Runtime {
+            chats: vec![
+                ("c1".into(), "trip".into(), turns(&["t1", "t2"])),
+                ("c2".into(), String::new(), turns(&["t3"])),
+            ],
+            failing: None,
+        }));
+        let mut feed = runtime(Arc::clone(&state));
         assert_eq!(feed.key().expect("key"), [7_u8; 32]);
 
         let mut known = BTreeMap::new();
@@ -400,40 +433,40 @@ mod tests {
             Source {
                 stamp: "t1".into(),
                 count: 1,
-                title: "old".into(),
+                title: "trip".into(),
             },
         );
         known.insert("gone".to_string(), Source::default());
-        let changes = feed.changes(&known).expect("changes");
-        assert!(changes.contains(&Change::Remove("gone".into())));
-        let added: Vec<(&str, &Source, usize)> = changes
-            .iter()
-            .filter_map(|c| match c {
-                Change::Add {
-                    source,
-                    known,
-                    pieces,
-                } => Some((source.as_str(), known, pieces.len())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(added.len(), 2, "{changes:?}");
-        let c1 = added.iter().find(|a| a.0 == "c1").expect("c1");
+        let to_index = |source: &str, title: &str| Change::Index {
+            source: source.into(),
+            stamp: String::new(),
+            title: title.into(),
+        };
         assert_eq!(
-            (c1.1.stamp.as_str(), c1.1.count, c1.1.title.as_str(), c1.2),
-            ("t2", 2, "trip", 1)
+            feed.changes(&known).expect("changes"),
+            [
+                Change::Remove("gone".into()),
+                to_index("c2", ""),
+                to_index("c1", "trip")
+            ],
+            "the newest chat first"
+        );
+        assert_eq!(
+            feed.page("c1", "t1").expect("page"),
+            [Turn {
+                id: "t2".into(),
+                time: "2026-12-01T10:00:00Z".into(),
+                role: "user".into(),
+                text: "turn t2".into(),
+            }]
         );
 
         // Up to date, renamed: only the title changes.
-        let mut known = BTreeMap::new();
-        known.insert(
-            "c1".to_string(),
-            Source {
-                stamp: "t2".into(),
-                count: 2,
-                title: "old".into(),
-            },
-        );
+        known.remove("gone");
+        let c1 = known.get_mut("c1").expect("c1");
+        c1.stamp = "t2".into();
+        c1.count = 2;
+        c1.title = "old".into();
         known.insert(
             "c2".to_string(),
             Source {
@@ -450,10 +483,15 @@ mod tests {
             }]
         );
 
-        // Fewer turns than indexed: indexed again from its first.
-        known.get_mut("c1").expect("c1").count = 3;
+        // A turn deleted and another written: as many turns, another last.
+        state.lock().expect("state").chats[0].2 = turns(&["t1", "t4"]);
+        known.get_mut("c1").expect("c1").title = "trip".into();
         let changes = feed.changes(&known).expect("changes");
         assert_eq!(changes[0], Change::Remove("c1".into()));
-        assert!(matches!(&changes[1], Change::Add { known, .. } if known.count == 2));
+        assert_eq!(changes[1], to_index("c1", "trip"));
+
+        // A turn without an id is refused, not taken as the start.
+        state.lock().expect("state").chats[0].2 = vec![(String::new(), "no id".into())];
+        assert!(feed.page("c1", "").is_err());
     }
 }

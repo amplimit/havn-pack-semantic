@@ -3,6 +3,8 @@
 //! encrypted when a key is given.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -33,7 +35,7 @@ const FUSION_K: f32 = 60.0;
 /// nearest's, and `MEANING_ONLY` of them at most. The model's cosines are
 /// close together: unrelated text is about 0.70 to 0.77 from a query,
 /// what answers it about 0.78 and more.
-const MEANING_FLOOR: f32 = 0.77;
+pub(crate) const MEANING_FLOOR: f32 = 0.77;
 const MEANING_MARGIN: f32 = 0.03;
 const MEANING_ONLY: usize = 3;
 
@@ -192,8 +194,23 @@ impl Index {
         let part = PathBuf::from(format!("{}.{}.part", path.display(), std::process::id()));
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
+            // The agent's tools write the workspace: a link put in the
+            // directory's place is not written through.
+            if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
+                bail!("{} is a link", dir.display());
+            }
         }
-        std::fs::write(&part, bytes).with_context(|| format!("writing {}", part.display()))?;
+        let _ = std::fs::remove_file(&part);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&part)
+            .with_context(|| format!("writing {}", part.display()))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&part, path).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
     }
@@ -267,14 +284,12 @@ impl Index {
             .collect();
         by_meaning.sort_by(|a, b| b.1.total_cmp(&a.1));
         by_meaning.truncate(CANDIDATES);
+        // Where the nearest are, not what they say: the agent's log is no
+        // place for the owner's chats.
         if crate::debug() {
             for (id, cosine) in by_meaning.iter().take(8) {
                 if let Some(r) = &self.records[*id as usize] {
-                    eprintln!(
-                        "havn-semantic: {cosine:.4} {:?} {}",
-                        r.place,
-                        text::excerpt(&r.text, 60)
-                    );
+                    eprintln!("havn-semantic: {cosine:.4} {:?}", r.place);
                 }
             }
         }

@@ -41,8 +41,11 @@ trap cleanup EXIT
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --version) VERSION="$2"; shift 2 ;;
-        --binary) BINARY="$2"; shift 2 ;;
+        --version|--binary)
+            if [ $# -lt 2 ]; then err "$1 takes a value"; exit 1; fi
+            if [ "$1" = --version ]; then VERSION="$2"; else BINARY="$2"; fi
+            shift 2
+            ;;
         *) err "unknown argument $1 (--version vX.Y.Z, --binary <path>)"; exit 1 ;;
     esac
 done
@@ -67,12 +70,8 @@ case "$(uname -m)" in
         ;;
     *) err "unsupported arch: $(uname -m) (x86_64 and aarch64 only)"; exit 4 ;;
 esac
-mkdir -p "$SHARE/semantic" "$SHARE/mcp-servers"
-avail_kb="$(df -Pk "$SHARE" | awk 'NR == 2 {print $4}')"
-if [ "$avail_kb" -lt $((NEEDED_MB * 1024)) ]; then
-    err "only $((avail_kb / 1024)) MB free under $SHARE — the install needs about $NEEDED_MB MB"
-    exit 5
-fi
+# Readable to agents whatever root's umask.
+install -d -m 0755 "$SHARE" "$SHARE/semantic" "$SHARE/mcp-servers"
 WORK="$(mktemp -d "$SHARE/semantic/.setup.XXXXXX")"
 
 # Download $1 to $2 over HTTPS only.
@@ -100,6 +99,11 @@ done
 if [ "$whole" -eq 1 ]; then
     log "the model is installed: $model_dir"
 else
+    avail_kb="$(df -Pk "$SHARE" | awk 'NR == 2 {print $4}')"
+    if [ "$avail_kb" -lt $((NEEDED_MB * 1024)) ]; then
+        err "only $((avail_kb / 1024)) MB free under $SHARE — the model needs about $NEEDED_MB MB"
+        exit 5
+    fi
     mkdir -p "$WORK/model"
     for entry in "${MODEL_FILES[@]}"; do
         read -r name sha <<<"$entry"
@@ -114,8 +118,17 @@ else
 fi
 ln -sfn "$(basename "$model_dir")" "$WORK/model-link"
 mv -T "$WORK/model-link" "$SHARE/semantic/model"
+# Models of earlier revisions: an index made with one is made again.
+for old in "$SHARE"/semantic/model-*; do
+    if [ -d "$old" ] && [ "$old" != "$model_dir" ]; then
+        rm -rf "$old"
+        log "removed $(basename "$old")"
+    fi
+done
 
-# The binary: one given, or the release's, checked against its .sha256.
+# The binary: one given, or the release's, checked against the .sha256
+# beside it, which tells a download cut short or garbled, not a release
+# replaced; the model files are pinned here.
 if [ -n "$BINARY" ]; then
     cp "$BINARY" "$WORK/havn-semantic"
 else

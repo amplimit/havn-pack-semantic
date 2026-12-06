@@ -88,10 +88,12 @@ jobs:
           key: musl-${{ matrix.target }}
       - name: install zig + cargo-zigbuild
         run: |
-          curl -fsSL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz \
-            | sudo tar -xJ -C /opt
+          curl --proto '=https' -fsSL -o /tmp/zig.tar.xz \
+            https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+          echo "d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea  /tmp/zig.tar.xz" | sha256sum -c
+          sudo tar -xJf /tmp/zig.tar.xz -C /opt
           echo "/opt/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
-          cargo install --locked cargo-zigbuild
+          cargo install --locked cargo-zigbuild --version 0.24.1
       - run: cargo zigbuild --locked --target ${{ matrix.target }}
         env:
           # RUSTFLAGS takes the place of .cargo/config.toml's: FP16 again
