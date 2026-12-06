@@ -310,13 +310,16 @@ impl Index {
         by_meaning.sort_by(|a, b| b.1.total_cmp(&a.1));
         by_meaning.truncate(CANDIDATES);
 
-        let mut keyword = self.keyword_scores(query);
+        // A record shares enough words when it scores a share of what the
+        // query's own words score, not of the best record: with no record
+        // sharing the question's telling words (a question in another
+        // language), the best shares only a common one.
+        let (mut keyword, full) = self.keyword_scores(query);
         keyword.retain(|id, _| !asked.contains(id));
-        let best_words = keyword.values().fold(0.0_f32, |m, s| m.max(*s));
         let by_words_enough = |id: &u32| {
             keyword
                 .get(id)
-                .is_some_and(|w| *w > 0.0 && *w >= best_words * WORDS_SHARE)
+                .is_some_and(|w| *w > 0.0 && *w >= full * WORDS_SHARE)
         };
         // Only text sharing enough words ranks by them: one sharing a common
         // word ("the", 什么) is not raised above what answers by meaning.
@@ -328,7 +331,13 @@ impl Index {
         by_words.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         by_words.truncate(CANDIDATES);
 
-        // The places given by meaning: the nearest, by their cosine alone.
+        // The places given by meaning: the nearest, by their cosine alone,
+        // but for those given by their words.
+        let worded: HashSet<String> = keyword
+            .keys()
+            .filter(|id| by_words_enough(id))
+            .filter_map(|id| self.records[*id as usize].as_ref().map(place_of))
+            .collect();
         let mut near_places = HashSet::new();
         let mut near = HashSet::new();
         for (id, cosine) in &by_meaning {
@@ -338,10 +347,10 @@ impl Index {
             let Some(record) = &self.records[*id as usize] else {
                 continue;
             };
-            if by_words_enough(id) {
+            let place = place_of(record);
+            if worded.contains(&place) {
                 continue;
             }
-            let place = place_of(record);
             if near_places.len() >= limit && !near_places.contains(&place) {
                 break;
             }
@@ -354,7 +363,9 @@ impl Index {
             for (id, cosine) in by_meaning.iter().take(8) {
                 if let Some(r) = &self.records[*id as usize] {
                     let given = if near.contains(id) {
-                        "given"
+                        "by meaning"
+                    } else if by_words_enough(id) {
+                        "by words"
                     } else {
                         "not given"
                     };
@@ -383,51 +394,71 @@ impl Index {
             .collect()
     }
 
-    /// The pieces of the question just asked: the owner's latest turn, the
-    /// last of the chat written in last. A search of the chats is made
+    /// The pieces of the question just asked: the owner's latest turn of
+    /// all, written in the last ten minutes. A search of the chats is made
     /// answering it, and it is in the index as what is newest is indexed
-    /// first; it says nothing of its answer, which is elsewhere.
+    /// first; it says nothing of its answer, which is elsewhere. Asked to
+    /// answer again, the agent answers that same turn, which is still the
+    /// latest of the owner's though the earlier answer came after it.
     fn asked(&self) -> HashSet<u32> {
-        let Some((chat, latest)) = self.sources.iter().max_by(|a, b| a.1.stamp.cmp(&b.1.stamp))
+        const WITHIN: u64 = 10 * 60 * 1000;
+        let latest = self
+            .records
+            .iter()
+            .flatten()
+            .filter_map(|r| match &r.place {
+                Place::Turn { turn, role, .. } if role == "user" => Some(turn.as_str()),
+                Place::Turn { .. } | Place::Lines { .. } => None,
+            })
+            .max();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let Some(latest) = latest
+            .filter(|turn| written_at(turn).is_some_and(|at| now.saturating_sub(at) <= WITHIN))
+            .map(str::to_string)
         else {
             return HashSet::new();
         };
-        self.of_source
-            .get(chat)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|id| {
-                matches!(
-                    self.records.get(*id as usize),
-                    Some(Some(Record { place: Place::Turn { turn, role, .. }, .. }))
-                        if *turn == latest.stamp && role == "user"
-                )
+        self.records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                matches!(r, Some(Record { place: Place::Turn { turn, .. }, .. }) if *turn == latest)
             })
+            .map(|(id, _)| id as u32)
             .collect()
     }
 
-    /// BM25 of each record with any word of `query`.
-    fn keyword_scores(&self, query: &str) -> HashMap<u32, f32> {
+    /// BM25 of each record with any word of `query`, and of a record that
+    /// had each of the query's words once and nothing else (as if each word
+    /// none has were in one record): what a record's share is of.
+    fn keyword_scores(&self, query: &str) -> (HashMap<u32, f32>, f32) {
         let mut scores = HashMap::new();
+        let mut full = 0.0;
         if self.live == 0 {
-            return scores;
+            return (scores, full);
         }
         let mut words = text::words(query);
         words.sort();
         words.dedup();
         let n = self.live as f32;
         let average = self.total_length as f32 / n;
+        let asked_length = words.len() as f32;
         for word in words {
-            let Some(postings) = self.postings.get(&word) else {
-                continue;
-            };
-            let live: Vec<&(u32, u16)> = postings
-                .iter()
+            // A word no record has counts in the query's own score too: a
+            // record sharing only "the" with a question whose telling words
+            // nothing has shares little of it.
+            let live: Vec<&(u32, u16)> = self
+                .postings
+                .get(&word)
+                .into_iter()
+                .flatten()
                 .filter(|(id, _)| self.records[*id as usize].is_some())
                 .collect();
             let df = live.len() as f32;
             let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+            full += idf * (K1 + 1.0) / (1.0 + K1 * (1.0 - B + B * asked_length / average));
             for (id, count) in live {
                 let tf = f32::from(*count);
                 let length = self.lengths[*id as usize] as f32;
@@ -435,8 +466,17 @@ impl Index {
                 *scores.entry(*id).or_default() += score;
             }
         }
-        scores
+        (scores, full)
     }
+}
+
+/// When turn `id` was written, in milliseconds since the epoch: Havn's turn
+/// ids are UUIDv7s, which begin with it.
+fn written_at(id: &str) -> Option<u64> {
+    let hex: String = id.chars().filter(|c| *c != '-').take(12).collect();
+    (hex.len() == 12)
+        .then(|| u64::from_str_radix(&hex, 16).ok())
+        .flatten()
 }
 
 /// What a result is given once by: a turn, or a file's first line.
@@ -489,15 +529,17 @@ mod tests {
         assert!(index.search("zebracorn", &axis(5), 3).is_empty());
     }
 
+    /// A vector at cosine `share` with `axis(0)`.
+    fn at(share: f32) -> Vec<f32> {
+        let mut v = vec![0.0; embed::DIMENSIONS];
+        v[0] = share;
+        v[1] = (1.0 - share * share).sqrt();
+        v
+    }
+
     #[test]
     fn only_the_nearest_by_meaning_alone_are_given() {
         let mut index = Index::default();
-        let near = |share: f32| {
-            let mut v = vec![0.0; embed::DIMENSIONS];
-            v[0] = share;
-            v[1] = (1.0 - share * share).sqrt();
-            v
-        };
         for (source, share) in [
             ("a", 0.95),
             ("b", 0.94),
@@ -507,7 +549,7 @@ mod tests {
             ("f", 0.92),
             ("g", 0.85),
         ] {
-            index.add(record(source, "words", &near(share)));
+            index.add(record(source, "words", &at(share)));
         }
         let hits = index.search("nothing shared", &axis(0), 5);
         let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
@@ -515,59 +557,60 @@ mod tests {
         assert_eq!(sources, ["a", "b", "c", "d", "e"]);
     }
 
-    /// The question itself, just asked in a chat and so in the index, is
-    /// the nearest by far: the answers further off are given with it.
+    /// One record far nearer than the rest (as the question itself would
+    /// be) does not hide those further off.
     #[test]
-    fn the_question_itself_does_not_hide_its_answers() {
+    fn the_nearest_by_far_does_not_hide_the_rest() {
         let mut index = Index::default();
-        let near = |share: f32| {
-            let mut v = vec![0.0; embed::DIMENSIONS];
-            v[0] = share;
-            v[1] = (1.0 - share * share).sqrt();
-            v
-        };
         for (source, share) in [
             ("asked", 0.97),
             ("answer", 0.82),
             ("also", 0.80),
             ("far", 0.60),
         ] {
-            index.add(record(source, "words", &near(share)));
+            index.add(record(source, "words", &at(share)));
         }
         let hits = index.search("nothing shared", &axis(0), 10);
         let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
         assert_eq!(sources, ["asked", "answer", "also"]);
     }
 
-    /// A vector at cosine `share` with `axis(0)`.
-    fn at(share: f32) -> Vec<f32> {
-        let mut v = vec![0.0; embed::DIMENSIONS];
-        v[0] = share;
-        v[1] = (1.0 - share * share).sqrt();
-        v
-    }
-
     /// Text sharing only a common word with the question is not raised
-    /// above what answers it by meaning alone.
+    /// above what answers it by meaning alone: with a record sharing a
+    /// telling word, and with none, as when the question is in another
+    /// language.
     #[test]
     fn a_common_word_does_not_take_the_answers_place() {
-        let mut index = Index::default();
-        index.add(record("lessons", "cello cello lessons booked", &at(0.5)));
-        for n in 0..6 {
-            index.add(record(
-                &format!("noise{n}"),
-                &format!("the weather on the day {n}"),
-                &at(0.72),
-            ));
+        for telling in [true, false] {
+            let mut index = Index::default();
+            // As in chats, the question's little words are common.
+            for n in 0..4 {
+                index.add(record(
+                    &format!("chat{n}"),
+                    "what is it about then",
+                    &at(0.3),
+                ));
+            }
+            if telling {
+                index.add(record("lessons", "cello cello lessons booked", &at(0.5)));
+            }
+            for n in 0..6 {
+                index.add(record(
+                    &format!("noise{n}"),
+                    &format!("the weather on the day {n}"),
+                    &at(0.72),
+                ));
+            }
+            index.add(record("answer", "my niece plays it at school", &at(0.85)));
+            let hits = index.search("what is the cello", &axis(0), 3);
+            let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
+            assert!(sources.contains(&"answer"), "{telling}: {sources:?}");
+            assert_eq!(
+                sources[0],
+                if telling { "lessons" } else { "answer" },
+                "{sources:?}"
+            );
         }
-        index.add(record("answer", "my niece plays it at school", &at(0.85)));
-        let hits = index.search("what is the cello", &axis(0), 3);
-        let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
-        assert!(sources.contains(&"answer"), "{sources:?}");
-        assert!(
-            sources.contains(&"lessons"),
-            "found by its word: {sources:?}"
-        );
     }
 
     #[test]
@@ -580,12 +623,18 @@ mod tests {
         assert_eq!(sources, ["near"]);
     }
 
-    /// The owner's latest turn, the question being answered, is not given;
-    /// the same question asked before, in another chat, is.
-    #[test]
-    fn the_question_being_answered_is_left_out() {
-        let mut index = Index::default();
-        let turn = |chat: &str, turn: &str, role: &str, share: f32| Record {
+    /// A turn id as Havn makes them, a UUIDv7 of `ago` milliseconds ago.
+    fn turn_id(ago: u64, n: u16) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_millis() as u64;
+        let hex = format!("{:012x}", now - ago);
+        format!("{}-{}-7{n:03x}-8000-000000000000", &hex[..8], &hex[8..])
+    }
+
+    fn turn(chat: &str, turn: &str, role: &str, share: f32) -> Record {
+        Record {
             source: chat.into(),
             place: Place::Turn {
                 chat: chat.into(),
@@ -595,24 +644,52 @@ mod tests {
             },
             text: "what instrument does my niece learn".into(),
             vector: embed::quantize(&at(share)),
-        };
-        index.add(turn("c0", "t1", "user", 0.96));
-        index.add(turn("c0", "t2", "assistant", 0.82));
-        index.add(turn("c1", "t3", "user", 0.97));
-        for (chat, stamp) in [("c0", "t2"), ("c1", "t3")] {
-            index.sources.insert(
-                chat.into(),
-                Source {
-                    stamp: stamp.into(),
-                    ..Source::default()
-                },
-            );
         }
-        let hits = index.search("what instrument does my niece learn", &axis(0), 5);
-        let turns: Vec<String> = hits.iter().map(|h| place_of(h.record)).collect();
-        assert!(!turns.contains(&"turn t3".to_string()), "{turns:?}");
-        assert!(turns.contains(&"turn t1".to_string()), "{turns:?}");
-        assert!(turns.contains(&"turn t2".to_string()), "{turns:?}");
+    }
+
+    fn turns_found(index: &Index) -> Vec<String> {
+        index
+            .search("what instrument does my niece learn", &axis(0), 5)
+            .iter()
+            .map(|h| place_of(h.record))
+            .collect()
+    }
+
+    /// The owner's latest turn, the question being answered, is not given:
+    /// also when an answer to it came after (asked to answer again); the
+    /// same question asked before, in another chat, is.
+    #[test]
+    fn the_question_being_answered_is_left_out() {
+        let (before, answer, asked, again) = (
+            turn_id(60 * 60 * 1000, 1),
+            turn_id(60 * 60 * 1000 - 5, 2),
+            turn_id(30 * 1000, 3),
+            turn_id(20 * 1000, 4),
+        );
+        let mut index = Index::default();
+        index.add(turn("c0", &before, "user", 0.96));
+        index.add(turn("c0", &answer, "assistant", 0.82));
+        index.add(turn("c1", &asked, "user", 0.97));
+        let found = turns_found(&index);
+        assert!(!found.contains(&format!("turn {asked}")), "{found:?}");
+        assert!(found.contains(&format!("turn {before}")), "{found:?}");
+        assert!(found.contains(&format!("turn {answer}")), "{found:?}");
+
+        // The answer given before it is answered again: the question is
+        // still the latest of the owner's.
+        index.add(turn("c1", &again, "assistant", 0.90));
+        let found = turns_found(&index);
+        assert!(!found.contains(&format!("turn {asked}")), "{found:?}");
+    }
+
+    /// The owner's latest turn written long ago is no question being
+    /// answered now (a search of the background's, a backlog): it is given.
+    #[test]
+    fn an_old_latest_turn_is_not_left_out() {
+        let old = turn_id(60 * 60 * 1000, 1);
+        let mut index = Index::default();
+        index.add(turn("c0", &old, "user", 0.96));
+        assert_eq!(turns_found(&index), [format!("turn {old}")]);
     }
 
     #[test]
