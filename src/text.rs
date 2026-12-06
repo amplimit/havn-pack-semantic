@@ -6,7 +6,7 @@ pub const PIECE_CHARS: usize = 480;
 
 /// Whether `c` is written without spaces between words: Chinese, Japanese
 /// and Korean.
-fn spaceless(c: char) -> bool {
+pub fn spaceless(c: char) -> bool {
     matches!(u32::from(c),
         0x3040..=0x30FF
         | 0x3400..=0x4DBF
