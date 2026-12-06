@@ -31,13 +31,17 @@ const CANDIDATES: usize = 50;
 const FUSION_K: f32 = 60.0;
 
 /// When a record found by meaning alone is given: its cosine with the
-/// query at least `MEANING_FLOOR`, and at most `MEANING_MARGIN` below the
-/// nearest's, and `MEANING_ONLY` of them at most. The model's cosines are
-/// close together: unrelated text is about 0.70 to 0.77 from a query,
-/// what answers it about 0.78 and more.
-pub(crate) const MEANING_FLOOR: f32 = 0.77;
-const MEANING_MARGIN: f32 = 0.03;
-const MEANING_ONLY: usize = 3;
+/// query at least `MEANING_FLOOR`, `MEANING_ONLY` of them at most, the
+/// nearest first. The model's cosines are close together, the more so
+/// across languages and for a few words: what answers a Chinese question
+/// about an English sentence was measured from 0.75 to 0.83, and as the
+/// second to fourth nearest for a query of two words, unrelated text from
+/// 0.70 to 0.79. Nor is the nearest a yardstick: the question itself, just
+/// asked in a chat, is near 0.97, and anything measured from it would leave
+/// the answers out. So the nearest few are given, for the agent to judge,
+/// and only text far from the query is left out.
+pub(crate) const MEANING_FLOOR: f32 = 0.70;
+const MEANING_ONLY: usize = 5;
 
 /// A record found by words is given when its keyword score is at least
 /// this share of the best.
@@ -312,7 +316,6 @@ impl Index {
             }
         }
         let cosines: HashMap<u32, f32> = by_meaning.iter().copied().collect();
-        let nearest = by_meaning.first().map_or(0.0, |(_, c)| *c);
 
         let keyword = self.keyword_scores(query);
         let best_words = keyword.values().fold(0.0_f32, |m, s| m.max(*s));
@@ -341,10 +344,7 @@ impl Index {
                     .get(&id)
                     .copied()
                     .unwrap_or_else(|| embed::similarity(vector, &record.vector));
-                if cosine < MEANING_FLOOR
-                    || cosine < nearest - MEANING_MARGIN
-                    || by_meaning_alone >= MEANING_ONLY
-                {
+                if cosine < MEANING_FLOOR || by_meaning_alone >= MEANING_ONLY {
                     return None;
                 }
                 by_meaning_alone += 1;
@@ -442,15 +442,40 @@ mod tests {
             ("b", 0.94),
             ("c", 0.935),
             ("d", 0.93),
-            ("e", 0.90),
-            ("f", 0.80),
+            ("e", 0.925),
+            ("f", 0.92),
+            ("g", 0.85),
         ] {
             index.add(record(source, "words", &near(share)));
         }
         let hits = index.search("nothing shared", &axis(0), 10);
         let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
-        // Within the margin of the nearest, three at most; not "f", far below.
-        assert_eq!(sources, ["a", "b", "c"]);
+        // The nearest five.
+        assert_eq!(sources, ["a", "b", "c", "d", "e"]);
+    }
+
+    /// The question itself, just asked in a chat and so in the index, is
+    /// the nearest by far: the answers further off are given with it.
+    #[test]
+    fn the_question_itself_does_not_hide_its_answers() {
+        let mut index = Index::default();
+        let near = |share: f32| {
+            let mut v = vec![0.0; embed::DIMENSIONS];
+            v[0] = share;
+            v[1] = (1.0 - share * share).sqrt();
+            v
+        };
+        for (source, share) in [
+            ("asked", 0.97),
+            ("answer", 0.82),
+            ("also", 0.80),
+            ("far", 0.60),
+        ] {
+            index.add(record(source, "words", &near(share)));
+        }
+        let hits = index.search("nothing shared", &axis(0), 10);
+        let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
+        assert_eq!(sources, ["asked", "answer", "also"]);
     }
 
     #[test]
