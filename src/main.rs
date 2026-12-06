@@ -6,7 +6,7 @@
 //!   runtime gives a server set `chats: true` over a descriptor of its own.
 //!
 //! It keeps its index in the agent's workspace, which the runtime names in
-//! `HAVN_WORKSPACE` (else its working directory), under
+//! `HAVN_WORKSPACE`, under
 //! `.havn/semantic/`; the chats' encrypted with the key the runtime keeps
 //! for it. `--model <dir>` is the model's directory
 //! (`/usr/share/havn/semantic/model` by default, which agents see
@@ -20,7 +20,7 @@ mod index;
 mod text;
 
 use std::io::{BufRead as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -135,16 +135,13 @@ fn main() -> Result<()> {
     // SAFETY: no other thread runs yet. candle computes on as many threads
     // as this says, as rayon does.
     unsafe { std::env::set_var("RAYON_NUM_THREADS", threads.to_string()) };
-    // The runtime names the agent's workspace; a server started otherwise
-    // works in its working directory, but not in `/`, where a Havn before
-    // 0.3.3 starts it.
-    let workspace = match std::env::var_os("HAVN_WORKSPACE") {
-        Some(dir) => PathBuf::from(dir),
-        None => std::env::current_dir().context("the working directory")?,
-    };
-    if workspace == Path::new("/") {
-        bail!("HAVN_WORKSPACE is not set: this server needs Havn 0.3.3 or later");
-    }
+    // The runtime names the agent's workspace. Without it (a Havn before
+    // 0.3.3) the working directory is no workspace: the gateway's own, or
+    // `/`, is not to be walked or written.
+    let workspace = std::env::var_os("HAVN_WORKSPACE")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .context("HAVN_WORKSPACE is not set to a path: this server needs Havn 0.3.3 or later")?;
     let (feed, file) = match mode {
         Mode::Chats => {
             // Nothing of this process (its memory, its descriptor of the
