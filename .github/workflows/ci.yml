@@ -93,3 +93,7 @@ jobs:
           echo "/opt/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
           cargo install --locked cargo-zigbuild
       - run: cargo zigbuild --locked --target ${{ matrix.target }}
+        env:
+          # RUSTFLAGS takes the place of .cargo/config.toml's: FP16 again
+          # for aarch64.
+          RUSTFLAGS: ${{ matrix.target == 'aarch64-unknown-linux-musl' && '-D warnings -C target-feature=+fp16' || '-D warnings' }}
