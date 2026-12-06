@@ -329,7 +329,7 @@ impl Index {
         // share of the best record, which with no record sharing the
         // question's telling words (a question in another language) shares
         // only a common one.
-        let words = self.words(query);
+        let words = self.words(query, &asked);
         let mut keyword = words.scores;
         keyword.retain(|id, _| !asked.contains(id));
         let by_words_enough = |id: &u32| {
@@ -454,26 +454,33 @@ impl Index {
     }
 
     /// How records match the words of `query`.
-    fn words(&self, query: &str) -> Words {
+    /// The question being answered, `asked`, counts in none of it: it has
+    /// every word of the query, and would make none rare.
+    fn words(&self, query: &str, asked: &HashSet<u32>) -> Words {
         let mut found = Words::default();
-        if self.live == 0 {
+        let counted = self.live.saturating_sub(asked.len());
+        if counted == 0 {
             return found;
         }
         let mut words = text::words(query);
         words.sort();
         words.dedup();
-        let n = self.live as f32;
-        let average = self.total_length as f32 / n;
+        let n = counted as f32;
+        let average = self.total_length as f32 / self.live as f32;
         // In two records at most, or one in two hundred.
-        let rare = (self.live / 200).max(2);
+        let rare = (counted / 200).max(2);
         for word in words {
             let live: Vec<&(u32, u16)> = self
                 .postings
                 .get(&word)
                 .into_iter()
                 .flatten()
-                .filter(|(id, _)| self.records[*id as usize].is_some())
+                .filter(|(id, _)| self.records[*id as usize].is_some() && !asked.contains(id))
                 .collect();
+            // Only a word of letters and digits is told by being rare: a
+            // pair of Chinese or Japanese characters across two words of a
+            // sentence (个展 of 那个展会) is rare by chance.
+            let telling = !word.chars().any(text::spaceless);
             let df = live.len() as f32;
             let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
             // A word no record has counts in what is covered of the query
@@ -486,7 +493,7 @@ impl Index {
                 let score = idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * length / average));
                 *found.scores.entry(*id).or_default() += score;
                 *found.covered.entry(*id).or_default() += idf;
-                if live.len() <= rare {
+                if telling && live.len() <= rare {
                     found.rare.insert(*id);
                 }
             }
@@ -662,6 +669,53 @@ mod tests {
             let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
             assert_eq!(sources, ["trip"], "{query}");
         }
+    }
+
+    /// A pair of Chinese characters across two words of the question, rare
+    /// by chance, does not make text that has it take the answer's place.
+    #[test]
+    fn a_chinese_pair_rare_by_chance_is_not_a_name() {
+        let mut index = Index::default();
+        index.add(record("show", "这个展览很好看", &at(0.8)));
+        index.add(record("also", "那个展览人很多", &at(0.8)));
+        index.add(record(
+            "answer",
+            "the fair is in Rotterdam on the ninth",
+            &at(0.85),
+        ));
+        let hits = index.search("我上次说的那个展会是几号", &axis(0), 2);
+        let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
+        assert!(sources.contains(&"answer"), "{sources:?}");
+    }
+
+    /// The question being answered has the name too: it does not make the
+    /// name common.
+    #[test]
+    fn the_question_does_not_make_a_name_common() {
+        let mut index = Index::default();
+        for n in 0..20 {
+            index.add(record(
+                &format!("chat{n}"),
+                "we talked about the weather",
+                &at(0.3),
+            ));
+        }
+        let mut old = turn("c0", &turn_id(60 * 60 * 1000, 1), "user", 0.3);
+        old.text = "we will be in Rotterdam".into();
+        index.add(old.clone());
+        old.place = Place::Turn {
+            chat: "c0".into(),
+            turn: turn_id(60 * 60 * 1000 - 5, 2),
+            time: "2026-12-06T04:00:00Z".into(),
+            role: "assistant".into(),
+        };
+        old.text = "Rotterdam has a big port".into();
+        index.add(old);
+        let mut asked = turn("c1", &turn_id(10 * 1000, 3), "user", 0.3);
+        asked.text = "when was I in Rotterdam".into();
+        index.add(asked);
+        let hits = index.search("when was I in Rotterdam", &axis(0), 5);
+        assert_eq!(hits.len(), 2, "both earlier turns, by the name");
     }
 
     #[test]
