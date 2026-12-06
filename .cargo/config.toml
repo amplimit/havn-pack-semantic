@@ -1,0 +1,8 @@
+# candle's gemm-f16 has half-precision instructions that aarch64 compiles
+# only with FP16 (ARMv8.2-A): the aarch64 build runs on CPUs that have it
+# (Graviton2 and later, Ampere, Cortex-A76 and later), as setup.sh checks.
+[target.aarch64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+fp16"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+fp16"]

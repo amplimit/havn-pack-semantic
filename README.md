@@ -25,7 +25,7 @@ sudo ./setup.sh
 
 It installs, checked against pinned SHA-256s:
 
-- `/usr/share/havn/mcp-servers/havn-semantic`, the static binary of this repository's release for the host's architecture (x86_64 or aarch64);
+- `/usr/share/havn/mcp-servers/havn-semantic`, the static binary of this repository's release for the host's architecture: x86_64, or aarch64 with FP16 (ARMv8.2-A: Graviton2 and later, Ampere, Cortex-A76 and later such as a Raspberry Pi 5; not a Raspberry Pi 4), which `setup.sh` checks;
 - `/usr/share/havn/semantic/model-614241f622f5/`, the model's `config.json`, `tokenizer.json` and `model.safetensors` (470 MB), with `/usr/share/havn/semantic/model` a link to it.
 
 Agents see `/usr` read-only, so no mount or other gateway setting is needed. `--binary <path>` installs a binary built here (`cargo build --release`) instead of the release's.

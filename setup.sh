@@ -56,7 +56,15 @@ for tool in curl tar sha256sum; do
 done
 case "$(uname -m)" in
     x86_64) TARGET="x86_64-unknown-linux-musl" ;;
-    aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;
+    aarch64|arm64)
+        TARGET="aarch64-unknown-linux-musl"
+        # The aarch64 build uses half-precision instructions (FP16,
+        # ARMv8.2-A): Graviton2 and later, Ampere, Cortex-A76 and later.
+        if ! grep -qwE 'fphp|asimdhp' /proc/cpuinfo; then
+            err "this CPU has no FP16 (ARMv8.2-A), which the aarch64 build needs (a Raspberry Pi 4 or Graviton1 does not have it)"
+            exit 4
+        fi
+        ;;
     *) err "unsupported arch: $(uname -m) (x86_64 and aarch64 only)"; exit 4 ;;
 esac
 mkdir -p "$SHARE/semantic" "$SHARE/mcp-servers"
