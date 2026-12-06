@@ -187,7 +187,9 @@ impl Index {
                 bytes.extend(sealed);
             }
         }
-        let part = PathBuf::from(format!("{}.part", path.display()));
+        // Its own: a server of a runtime gone may still save while the
+        // next one's starts.
+        let part = PathBuf::from(format!("{}.{}.part", path.display(), std::process::id()));
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }

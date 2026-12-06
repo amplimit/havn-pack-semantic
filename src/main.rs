@@ -5,7 +5,8 @@
 //! - `havn-semantic chats`: the owner's past chats, which the agent's
 //!   runtime gives a server set `chats: true` over a descriptor of its own.
 //!
-//! It runs in the agent's workspace and keeps its index there, under
+//! It keeps its index in the agent's workspace, which the runtime names in
+//! `HAVN_WORKSPACE` (else its working directory), under
 //! `.havn/semantic/`; the chats' encrypted with the key the runtime keeps
 //! for it. `--model <dir>` is the model's directory
 //! (`/usr/share/havn/semantic/model` by default, which agents see
@@ -126,7 +127,12 @@ fn main() -> Result<()> {
     // SAFETY: no other thread runs yet. candle computes on as many threads
     // as this says, as rayon does.
     unsafe { std::env::set_var("RAYON_NUM_THREADS", threads.to_string()) };
-    let workspace = std::env::current_dir().context("the working directory")?;
+    // The runtime names the agent's workspace; a server started otherwise
+    // works in its working directory.
+    let workspace = match std::env::var_os("HAVN_WORKSPACE") {
+        Some(dir) => PathBuf::from(dir),
+        None => std::env::current_dir().context("the working directory")?,
+    };
     let (feed, file) = match mode {
         Mode::Chats => (Feed::Chats(feed::Chats::open()?), "chats.idx"),
         Mode::Workspace => (

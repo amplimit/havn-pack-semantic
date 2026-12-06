@@ -11,7 +11,7 @@ It is one MCP server, `havn-semantic`, that an agent runs twice:
 
 Results are ranked by meaning (the vectors of [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small), about 100 languages) and by words (BM25; Chinese, Japanese and Korean by pairs of characters) together, so names, numbers and code still match as written. A result found by meaning alone is given only when it is about as near as the nearest; a question nothing answers gets none.
 
-Needs Havn 0.3.3 or later: MCP servers start in the agent's workspace, and a server set `chats: true` gets the owner's chats.
+Needs Havn 0.3.3 or later: MCP servers are told the agent's workspace in `HAVN_WORKSPACE`, and a server set `chats: true` gets the owner's chats.
 
 ## Install
 
