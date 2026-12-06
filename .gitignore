@@ -1,0 +1,13 @@
+/target/
+
+# Local model files for tests
+/model/
+
+# Claude Code
+.claude/
+
+# OS / editor noise
+.DS_Store
+*.swp
+.vscode/
+.idea/
