@@ -116,10 +116,12 @@ for entry in "${MODEL_FILES[@]}"; do
         whole=0
     fi
 done
-if [ "$(cat "$model_dir/revision" 2>/dev/null)" != "$MODEL_REVISION" ]; then
-    whole=0
-fi
 if [ "$whole" -eq 1 ]; then
+    # An install of an earlier setup.sh has its files but no revision mark.
+    if [ "$(cat "$model_dir/revision" 2>/dev/null)" != "$MODEL_REVISION" ]; then
+        echo "$MODEL_REVISION" > "$model_dir/revision"
+        chmod 0644 "$model_dir/revision"
+    fi
     log "the model is installed: $model_dir"
 else
     avail_kb="$(df -Pk "$SHARE" | awk 'NR == 2 {print $4}')"

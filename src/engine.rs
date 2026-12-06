@@ -245,7 +245,7 @@ impl Engine {
                                 self.pending.push_front(source);
                             } else {
                                 eprintln!(
-                                    "havn-semantic: {source} could not be read {TRIES} times; left until it changes or the next start"
+                                    "havn-semantic: {source} could not be read {TRIES} times; left until the feed is next looked at"
                                 );
                             }
                             return Err(e);
@@ -266,9 +266,12 @@ impl Engine {
                     .map(|(_, t)| t.as_str())
                     .collect();
                 match self.embed(&texts, Role::Passage) {
-                    Ok(vectors) => unit
-                        .vectors
-                        .extend(vectors.iter().map(|v| embed::quantize(v))),
+                    Ok(vectors) => {
+                        unit.vectors
+                            .extend(vectors.iter().map(|v| embed::quantize(v)));
+                        // Failures in a row are what pass a source over.
+                        unit.failures = 0;
+                    }
                     Err(e) => {
                         unit.failures += 1;
                         if unit.failures < TRIES {
