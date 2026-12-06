@@ -87,44 +87,9 @@ check() {
     fi
 }
 
-# The model, unless this revision is installed whole.
-model_dir="$SHARE/semantic/model-${MODEL_REVISION:0:12}"
-whole=1
-for entry in "${MODEL_FILES[@]}"; do
-    read -r name sha <<<"$entry"
-    if ! { [ -f "$model_dir/$name" ] && echo "$sha  $model_dir/$name" | sha256sum -c --status; }; then
-        whole=0
-    fi
-done
-if [ "$whole" -eq 1 ]; then
-    log "the model is installed: $model_dir"
-else
-    avail_kb="$(df -Pk "$SHARE" | awk 'NR == 2 {print $4}')"
-    if [ "$avail_kb" -lt $((NEEDED_MB * 1024)) ]; then
-        err "only $((avail_kb / 1024)) MB free under $SHARE — the model needs about $NEEDED_MB MB"
-        exit 5
-    fi
-    mkdir -p "$WORK/model"
-    for entry in "${MODEL_FILES[@]}"; do
-        read -r name sha <<<"$entry"
-        fetch "$MODEL_URL/$name" "$WORK/model/$name"
-        check "$WORK/model/$name" "$sha"
-    done
-    chmod 0755 "$WORK/model"
-    chmod 0644 "$WORK/model"/*
-    rm -rf "$model_dir"
-    mv "$WORK/model" "$model_dir"
-    log "installed the model: $model_dir"
-fi
-ln -sfn "$(basename "$model_dir")" "$WORK/model-link"
-mv -T "$WORK/model-link" "$SHARE/semantic/model"
-# Models of earlier revisions: an index made with one is made again.
-for old in "$SHARE"/semantic/model-*; do
-    if [ -d "$old" ] && [ "$old" != "$model_dir" ]; then
-        rm -rf "$old"
-        log "removed $(basename "$old")"
-    fi
-done
+# Everything is fetched and checked first, then put in place, the binary
+# last but for the link: a binary and a model of different releases do not
+# run together (the binary checks the model's revision file).
 
 # The binary: one given, or the release's, checked against the .sha256
 # beside it, which tells a download cut short or garbled, not a release
@@ -141,8 +106,51 @@ else
 fi
 chmod 0755 "$WORK/havn-semantic"
 "$WORK/havn-semantic" --version >/dev/null || { err "the binary does not run here"; exit 7; }
+
+# The model, unless this revision is installed whole.
+model_dir="$SHARE/semantic/model-${MODEL_REVISION:0:12}"
+whole=1
+for entry in "${MODEL_FILES[@]}"; do
+    read -r name sha <<<"$entry"
+    if ! { [ -f "$model_dir/$name" ] && echo "$sha  $model_dir/$name" | sha256sum -c --status; }; then
+        whole=0
+    fi
+done
+if [ "$(cat "$model_dir/revision" 2>/dev/null)" != "$MODEL_REVISION" ]; then
+    whole=0
+fi
+if [ "$whole" -eq 1 ]; then
+    log "the model is installed: $model_dir"
+else
+    avail_kb="$(df -Pk "$SHARE" | awk 'NR == 2 {print $4}')"
+    if [ "$avail_kb" -lt $((NEEDED_MB * 1024)) ]; then
+        err "only $((avail_kb / 1024)) MB free under $SHARE — the model needs about $NEEDED_MB MB"
+        exit 5
+    fi
+    mkdir -p "$WORK/model"
+    for entry in "${MODEL_FILES[@]}"; do
+        read -r name sha <<<"$entry"
+        fetch "$MODEL_URL/$name" "$WORK/model/$name"
+        check "$WORK/model/$name" "$sha"
+    done
+    echo "$MODEL_REVISION" > "$WORK/model/revision"
+    chmod 0755 "$WORK/model"
+    chmod 0644 "$WORK/model"/*
+    rm -rf "$model_dir"
+    mv "$WORK/model" "$model_dir"
+    log "installed the model: $model_dir"
+fi
 mv "$WORK/havn-semantic" "$SHARE/mcp-servers/havn-semantic"
 log "installed $("$SHARE/mcp-servers/havn-semantic" --version): $SHARE/mcp-servers/havn-semantic"
+ln -sfn "$(basename "$model_dir")" "$WORK/model-link"
+mv -T "$WORK/model-link" "$SHARE/semantic/model"
+# Models of earlier revisions: an index made with one is made again.
+for old in "$SHARE"/semantic/model-*; do
+    if [ -d "$old" ] && [ "$old" != "$model_dir" ]; then
+        rm -rf "$old"
+        log "removed $(basename "$old")"
+    fi
+done
 
 cat <<EOF
 

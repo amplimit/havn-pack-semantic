@@ -32,6 +32,14 @@ pub enum Change {
     },
 }
 
+/// What a look at the feed found: the changes since what the index knows,
+/// and every source there is now.
+#[derive(Debug, Default)]
+pub struct Look {
+    pub changes: Vec<Change>,
+    pub listed: HashSet<String>,
+}
+
 /// A turn of a chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
@@ -66,6 +74,9 @@ const SKIPPED: &[&str] = &[
 pub struct Chats {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
+    /// An answer did not come whole: the next one read might be its, so
+    /// none is trusted again.
+    broken: bool,
 }
 
 impl Chats {
@@ -86,18 +97,38 @@ impl Chats {
     fn over(writer: UnixStream) -> Result<Self> {
         writer.set_read_timeout(Some(ANSWER_WITHIN))?;
         let reader = BufReader::new(writer.try_clone()?);
-        Ok(Self { reader, writer })
+        Ok(Self {
+            reader,
+            writer,
+            broken: false,
+        })
+    }
+
+    /// Whether the channel can no longer be trusted: the server is to
+    /// exit, and be started again with the agent.
+    pub fn broken(&self) -> bool {
+        self.broken
     }
 
     fn ask(&mut self, request: &Value) -> Result<Value> {
+        if self.broken {
+            bail!("the channel of the owner's chats is broken");
+        }
         let mut line = request.to_string();
         line.push('\n');
-        self.writer.write_all(line.as_bytes())?;
         let mut answer = String::new();
-        if self.reader.read_line(&mut answer)? == 0 {
-            bail!("the runtime closed the channel of the owner's chats");
-        }
-        let answer: Value = serde_json::from_str(&answer).context("the runtime's answer")?;
+        let read = self
+            .writer
+            .write_all(line.as_bytes())
+            .and_then(|()| self.reader.read_line(&mut answer));
+        let answer = match read {
+            Ok(n) if n > 0 && answer.ends_with('\n') => serde_json::from_str::<Value>(&answer).ok(),
+            _ => None,
+        };
+        let Some(answer) = answer else {
+            self.broken = true;
+            bail!("the runtime's answer did not come whole (closed, or late)");
+        };
         if let Some(error) = answer.get("error").and_then(Value::as_str) {
             bail!("the runtime: {error}");
         }
@@ -114,10 +145,16 @@ impl Chats {
 
     /// What changed in the owner's chats since `known`, the newest chats
     /// first.
-    pub fn changes(&mut self, known: &BTreeMap<String, Source>) -> Result<Vec<Change>> {
+    pub fn changes(&mut self, known: &BTreeMap<String, Source>) -> Result<Look> {
         let answer = self.ask(&json!({"op": "chats"}))?;
-        let chats = answer["chats"].as_array().cloned().unwrap_or_default();
-        let listed: HashSet<&str> = chats.iter().filter_map(|c| c["id"].as_str()).collect();
+        let chats = answer["chats"]
+            .as_array()
+            .cloned()
+            .context("the runtime's answer has no chats")?;
+        let listed: HashSet<String> = chats
+            .iter()
+            .filter_map(|c| c["id"].as_str().map(str::to_string))
+            .collect();
         let mut changes: Vec<Change> = known
             .keys()
             .filter(|id| !listed.contains(id.as_str()))
@@ -150,7 +187,7 @@ impl Chats {
                 title,
             });
         }
-        Ok(changes)
+        Ok(Look { changes, listed })
     }
 
     /// Chat `chat`'s turns after turn `after` (from its first when empty),
@@ -162,7 +199,11 @@ impl Chats {
         }
         let answer = self.ask(&request)?;
         let mut turns = Vec::new();
-        for turn in answer["turns"].as_array().cloned().unwrap_or_default() {
+        for turn in answer["turns"]
+            .as_array()
+            .cloned()
+            .context("the runtime's answer has no turns")?
+        {
             let text = |key: &str| turn[key].as_str().unwrap_or_default().to_string();
             let id = text("id");
             if id.is_empty() {
@@ -191,14 +232,14 @@ impl Files {
 
     /// What changed in the files since `known`, the smallest first: notes
     /// are searchable before a large log is indexed.
-    pub fn changes(&self, known: &BTreeMap<String, Source>) -> Vec<Change> {
+    pub fn changes(&self, known: &BTreeMap<String, Source>) -> Look {
         let mut found = Vec::new();
         walk(&self.root, &self.root, &mut found);
         found.sort_by_key(|(_, size, _)| *size);
-        let seen: HashSet<&str> = found.iter().map(|(path, _, _)| path.as_str()).collect();
+        let listed: HashSet<String> = found.iter().map(|(path, _, _)| path.clone()).collect();
         let mut changes: Vec<Change> = known
             .keys()
-            .filter(|path| !seen.contains(path.as_str()))
+            .filter(|path| !listed.contains(path.as_str()))
             .map(|path| Change::Remove(path.clone()))
             .collect();
         for (path, _, stamp) in found {
@@ -211,7 +252,7 @@ impl Files {
                 title: String::new(),
             });
         }
-        changes
+        Look { changes, listed }
     }
 
     /// The text of file `path` of the workspace; none when it is not a
@@ -293,6 +334,8 @@ pub mod testing {
         pub chats: Vec<Chat>,
         /// Answer every request with this error.
         pub failing: Option<String>,
+        /// Answer `chats` without them.
+        pub garbled: bool,
     }
 
     pub fn runtime(state: Arc<Mutex<Runtime>>) -> Chats {
@@ -309,6 +352,7 @@ pub mod testing {
                     json!({"error": error})
                 } else {
                     match request["op"].as_str() {
+                        Some("chats") if state.garbled => json!({}),
                         Some("chats") => {
                             json!({"chats": state.chats.iter().map(|(id, title, turns)| json!({
                             "id": id, "title": title, "turns": turns.len(),
@@ -363,7 +407,7 @@ mod tests {
         std::os::unix::fs::symlink("/etc/hostname", root.join("link.txt")).expect("link");
         let files = Files::new(root.to_path_buf());
 
-        let changes = files.changes(&BTreeMap::new());
+        let changes = files.changes(&BTreeMap::new()).changes;
         let sources: Vec<&str> = changes
             .iter()
             .map(|c| match c {
@@ -396,11 +440,11 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
-        assert!(files.changes(&known).is_empty(), "nothing changed");
+        assert!(files.changes(&known).changes.is_empty(), "nothing changed");
 
         std::fs::write(root.join("notes.md"), "Kestrel moved to Neon, then back\n").expect("write");
         std::fs::remove_file(root.join("photo.jpg")).expect("remove");
-        let changes = files.changes(&known);
+        let changes = files.changes(&known).changes;
         assert!(changes.contains(&Change::Remove("photo.jpg".into())));
         assert!(
             changes
@@ -422,7 +466,7 @@ mod tests {
                 ("c1".into(), "trip".into(), turns(&["t1", "t2"])),
                 ("c2".into(), String::new(), turns(&["t3"])),
             ],
-            failing: None,
+            ..Runtime::default()
         }));
         let mut feed = runtime(Arc::clone(&state));
         assert_eq!(feed.key().expect("key"), [7_u8; 32]);
@@ -443,7 +487,7 @@ mod tests {
             title: title.into(),
         };
         assert_eq!(
-            feed.changes(&known).expect("changes"),
+            feed.changes(&known).expect("changes").changes,
             [
                 Change::Remove("gone".into()),
                 to_index("c2", ""),
@@ -476,7 +520,7 @@ mod tests {
             },
         );
         assert_eq!(
-            feed.changes(&known).expect("changes"),
+            feed.changes(&known).expect("changes").changes,
             [Change::Retitle {
                 source: "c1".into(),
                 title: "trip".into()
@@ -486,7 +530,7 @@ mod tests {
         // A turn deleted and another written: as many turns, another last.
         state.lock().expect("state").chats[0].2 = turns(&["t1", "t4"]);
         known.get_mut("c1").expect("c1").title = "trip".into();
-        let changes = feed.changes(&known).expect("changes");
+        let changes = feed.changes(&known).expect("changes").changes;
         assert_eq!(changes[0], Change::Remove("c1".into()));
         assert_eq!(changes[1], to_index("c1", "trip"));
 

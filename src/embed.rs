@@ -10,6 +10,9 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::bert::{BertModel, Config};
 use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 
+/// The model's revision this binary is made for.
+pub const REVISION: &str = "614241f622f53c4eeff9890bdc4f31cfecc418b3";
+
 /// Dimensions of a vector.
 pub const DIMENSIONS: usize = 384;
 
@@ -41,6 +44,17 @@ impl Model {
     /// The model in `dir`: its `config.json`, `tokenizer.json` and
     /// `model.safetensors`.
     pub fn load(dir: &Path) -> Result<Self> {
+        // setup.sh says which revision it installed: another one's vectors
+        // would be mixed with this one's in an index that says this one.
+        if let Ok(revision) = std::fs::read_to_string(dir.join("revision"))
+            && revision.trim() != REVISION
+        {
+            anyhow::bail!(
+                "the model in {} is revision {}, not {REVISION}: install the setup.sh of this release",
+                dir.display(),
+                revision.trim()
+            );
+        }
         let raw = std::fs::read(dir.join("config.json")).context("reading config.json")?;
         let config: Config = serde_json::from_slice(&raw).context("parsing config.json")?;
         let hidden = serde_json::from_slice::<serde_json::Value>(&raw)?["hidden_size"].as_u64();

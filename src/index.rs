@@ -3,7 +3,7 @@
 //! encrypted when a key is given.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
@@ -114,11 +114,22 @@ impl Index {
     /// that does not decrypt is an error: it is not this server's, or was
     /// changed.
     pub fn open(path: &Path, key: Option<&[u8; 32]>) -> Result<Self> {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
+        // Not through a link, nor waiting on a pipe, put in its place.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path);
+        let mut file = match file {
+            Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
+        if !file.metadata()?.is_file() {
+            bail!("{} is not a file", path.display());
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .with_context(|| format!("reading {}", path.display()))?;
         if bytes.len() < 6 || &bytes[..4] != MAGIC || bytes[5] != FORMAT {
             eprintln!(
                 "havn-semantic: {} is of another format, indexing again",
@@ -193,11 +204,18 @@ impl Index {
         // next one's starts.
         let part = PathBuf::from(format!("{}.{}.part", path.display(), std::process::id()));
         if let Some(dir) = path.parent() {
+            // The agent's tools write the workspace: a link put in the place
+            // of the index's directory, or of the one it is in
+            // (`.havn/semantic`), is not written through.
+            let linked =
+                |d: &Path| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_symlink());
+            let above = dir.parent().unwrap_or(dir);
+            if linked(above) || linked(dir) {
+                bail!("{} is reached through a link", dir.display());
+            }
             std::fs::create_dir_all(dir)?;
-            // The agent's tools write the workspace: a link put in the
-            // directory's place is not written through.
-            if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
-                bail!("{} is a link", dir.display());
+            if linked(above) || linked(dir) {
+                bail!("{} is reached through a link", dir.display());
             }
         }
         let _ = std::fs::remove_file(&part);

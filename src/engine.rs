@@ -8,14 +8,14 @@
 //! batch, not a source. What changed since the first look goes first. The
 //! model is loaded when there is something to embed and let go once idle.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
 use crate::embed::{self, Embedder, Quantized, Role};
-use crate::feed::{self, Change, Chats, Files};
+use crate::feed::{self, Change, Chats, Files, Look};
 use crate::index::{Index, Place, Record, Source};
 use crate::text;
 
@@ -31,7 +31,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(5 * 60);
 /// backlog is indexed afterwards. Well within Havn's 60 seconds a call.
 const BEFORE_SEARCH: Duration = Duration::from_secs(10);
 
-/// Times a source's batch may fail before the source is passed over.
+/// Times a source may fail to be read, or a batch of it to be embedded
+/// (the model loaded), before it is passed over.
 const TRIES: u32 = 3;
 
 /// Characters of a piece shown with a result.
@@ -47,11 +48,12 @@ pub type Loader = Box<dyn Fn() -> Result<Box<dyn Embedder>> + Send>;
 
 /// A source queued to be indexed.
 struct Job {
-    source: String,
     /// A file's stamp as it was seen.
     stamp: String,
     /// A chat's title.
     title: String,
+    /// Times it failed to be read.
+    tries: u32,
 }
 
 /// A source's pieces being embedded.
@@ -74,7 +76,9 @@ pub struct Engine {
     load: Loader,
     model: Option<Box<dyn Embedder>>,
     used: Instant,
-    pending: VecDeque<Job>,
+    /// The sources queued, in order; one no longer in `jobs` was dropped.
+    pending: VecDeque<String>,
+    jobs: HashMap<String, Job>,
     current: Option<Unit>,
     looked: bool,
     unsaved: bool,
@@ -108,6 +112,7 @@ impl Engine {
             model: None,
             used: Instant::now(),
             pending: VecDeque::new(),
+            jobs: HashMap::new(),
             current: None,
             looked: false,
             unsaved: false,
@@ -117,28 +122,41 @@ impl Engine {
 
     /// Whether some sources are left to index.
     pub fn busy(&self) -> bool {
-        self.current.is_some() || !self.pending.is_empty()
+        self.current.is_some() || !self.jobs.is_empty()
     }
 
     /// Sources left to index.
     pub fn left(&self) -> usize {
-        self.pending.len() + usize::from(self.current.is_some())
+        self.jobs.len() + usize::from(self.current.is_some())
     }
 
-    /// Ask the feed what changed: take out what is gone and rename chats at
-    /// once, queue the rest.
+    /// Whether the channel of the owner's chats can no longer be trusted.
+    pub fn broken(&self) -> bool {
+        matches!(&self.feed, Feed::Chats(chats) if chats.broken())
+    }
+
+    /// Ask the feed what changed: take out what is gone (queued or being
+    /// indexed too) and rename chats at once, queue the rest.
     pub fn look(&mut self) -> Result<()> {
-        let changes = match &mut self.feed {
+        let Look { changes, listed } = match &mut self.feed {
             Feed::Chats(chats) => chats.changes(&self.index.sources)?,
             Feed::Files(files) => files.changes(&self.index.sources),
         };
-        let lately = self.looked;
-        self.looked = true;
+        self.jobs.retain(|source, _| listed.contains(source));
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|u| !listed.contains(&u.source))
+        {
+            self.current = None;
+        }
+        let chats = matches!(self.feed, Feed::Chats(_));
+        let mut queued = Vec::new();
         for change in changes {
             match change {
                 Change::Remove(source) => {
                     self.index.remove(&source);
-                    self.pending.retain(|job| job.source != source);
+                    self.jobs.remove(&source);
                     if self.current.as_ref().is_some_and(|u| u.source == source) {
                         self.current = None;
                     }
@@ -148,8 +166,11 @@ impl Engine {
                     if let Some(known) = self.index.sources.get_mut(&source) {
                         known.title.clone_from(&title);
                     }
-                    for job in self.pending.iter_mut().filter(|j| j.source == source) {
+                    if let Some(job) = self.jobs.get_mut(&source) {
                         job.title.clone_from(&title);
+                    }
+                    if let Some(unit) = self.current.as_mut().filter(|u| u.source == source) {
+                        unit.known.title.clone_from(&title);
                     }
                     self.unsaved = true;
                 }
@@ -158,34 +179,42 @@ impl Engine {
                     stamp,
                     title,
                 } => {
-                    if let Some(job) = self.pending.iter_mut().find(|j| j.source == source) {
+                    if let Some(job) = self.jobs.get_mut(&source) {
                         job.stamp = stamp;
                         job.title = title;
                         continue;
                     }
-                    if let Some(unit) = &self.current
-                        && unit.source == source
-                    {
+                    if let Some(unit) = self.current.as_mut().filter(|u| u.source == source) {
                         // A chat's next page follows; a file changed since
                         // it was read is read again.
-                        if unit.known.stamp == stamp || matches!(self.feed, Feed::Chats(_)) {
+                        if chats || unit.known.stamp == stamp {
+                            unit.known.title = title;
                             continue;
                         }
                         self.current = None;
                     }
-                    let job = Job {
-                        source,
-                        stamp,
-                        title,
-                    };
-                    if lately {
-                        self.pending.push_front(job);
-                    } else {
-                        self.pending.push_back(job);
-                    }
+                    self.jobs.insert(
+                        source.clone(),
+                        Job {
+                            stamp,
+                            title,
+                            tries: 0,
+                        },
+                    );
+                    queued.push(source);
                 }
             }
         }
+        // What changed lately goes before what was there, in the feed's
+        // order: small files and new chats first.
+        if self.looked {
+            for source in queued.into_iter().rev() {
+                self.pending.push_front(source);
+            }
+        } else {
+            self.pending.extend(queued);
+        }
+        self.looked = true;
         Ok(())
     }
 
@@ -195,20 +224,42 @@ impl Engine {
             let mut unit = match self.current.take() {
                 Some(unit) => unit,
                 None => {
-                    let Some(job) = self.pending.pop_front() else {
+                    let Some(source) = self.pending.pop_front() else {
                         break;
                     };
-                    match self.unit(&job) {
+                    let Some(job) = self.jobs.remove(&source) else {
+                        continue;
+                    };
+                    match self.unit(&source, &job) {
                         Ok(Some(unit)) => unit,
                         Ok(None) => continue,
                         Err(e) => {
-                            self.pending.push_front(job);
+                            if job.tries + 1 < TRIES {
+                                self.jobs.insert(
+                                    source.clone(),
+                                    Job {
+                                        tries: job.tries + 1,
+                                        ..job
+                                    },
+                                );
+                                self.pending.push_front(source);
+                            } else {
+                                eprintln!(
+                                    "havn-semantic: {source} could not be read {TRIES} times; left until it changes or the next start"
+                                );
+                            }
                             return Err(e);
                         }
                     }
                 }
             };
             if unit.vectors.len() < unit.pieces.len() {
+                // A model that does not load fails no source: nothing is
+                // passed over until it can embed.
+                if let Err(e) = self.ready() {
+                    self.current = Some(unit);
+                    return Err(e);
+                }
                 let end = (unit.vectors.len() + embed::BATCH).min(unit.pieces.len());
                 let texts: Vec<&str> = unit.pieces[unit.vectors.len()..end]
                     .iter()
@@ -241,19 +292,19 @@ impl Engine {
         Ok(())
     }
 
-    /// Read the source `job` names: a file whole, a chat's next page.
-    fn unit(&mut self, job: &Job) -> Result<Option<Unit>> {
+    /// Read `source`: a file whole, a chat's next page.
+    fn unit(&mut self, source: &str, job: &Job) -> Result<Option<Unit>> {
         match &mut self.feed {
             Feed::Files(files) => {
                 let pieces = files
-                    .read(&job.source)
+                    .read(source)
                     .map(|text| {
                         text::pieces(&text)
                             .into_iter()
                             .map(|(from, to, piece)| {
                                 (
                                     Place::Lines {
-                                        path: job.source.clone(),
+                                        path: source.to_string(),
                                         from: u32::try_from(from).unwrap_or(u32::MAX),
                                         to: u32::try_from(to).unwrap_or(u32::MAX),
                                     },
@@ -264,7 +315,7 @@ impl Engine {
                     })
                     .unwrap_or_default();
                 Ok(Some(Unit {
-                    source: job.source.clone(),
+                    source: source.to_string(),
                     known: Source {
                         stamp: job.stamp.clone(),
                         ..Source::default()
@@ -276,13 +327,8 @@ impl Engine {
                 }))
             }
             Feed::Chats(chats) => {
-                let had = self
-                    .index
-                    .sources
-                    .get(&job.source)
-                    .cloned()
-                    .unwrap_or_default();
-                let turns = chats.page(&job.source, &had.stamp)?;
+                let had = self.index.sources.get(source).cloned().unwrap_or_default();
+                let turns = chats.page(source, &had.stamp)?;
                 let Some(last) = turns.last() else {
                     return Ok(None);
                 };
@@ -297,7 +343,7 @@ impl Engine {
                     for (_, _, piece) in text::pieces(&turn.text) {
                         pieces.push((
                             Place::Turn {
-                                chat: job.source.clone(),
+                                chat: source.to_string(),
                                 turn: turn.id.clone(),
                                 time: turn.time.clone(),
                                 role: turn.role.clone(),
@@ -307,7 +353,7 @@ impl Engine {
                     }
                 }
                 Ok(Some(Unit {
-                    source: job.source.clone(),
+                    source: source.to_string(),
                     known,
                     pieces,
                     vectors: Vec::new(),
@@ -334,32 +380,39 @@ impl Engine {
             });
         }
         if unit.more {
-            self.pending.push_front(Job {
-                source: unit.source.clone(),
-                stamp: String::new(),
-                title: unit.known.title.clone(),
-            });
+            self.jobs.insert(
+                unit.source.clone(),
+                Job {
+                    stamp: String::new(),
+                    title: unit.known.title.clone(),
+                    tries: 0,
+                },
+            );
+            self.pending.push_front(unit.source.clone());
         }
         self.index.sources.insert(unit.source, unit.known);
         self.unsaved = true;
     }
 
-    /// A unit whose batches keep failing: known as indexed without them,
-    /// so the rest goes on; said in the log.
-    fn pass_over(&mut self, unit: Unit) {
+    /// A unit a batch of which keeps failing to embed, the model loaded:
+    /// what was embedded of it is added, the rest left out, said in the
+    /// log, so the rest of the index goes on.
+    fn pass_over(&mut self, mut unit: Unit) {
         let what = match self.feed {
             Feed::Chats(_) => format!("turns of chat {} up to {}", unit.source, unit.known.stamp),
-            Feed::Files(_) => unit.source.clone(),
+            Feed::Files(_) => format!("file {}", unit.source),
         };
-        eprintln!("havn-semantic: {what} left out of the index after {TRIES} failures");
-        self.add(Unit {
-            pieces: Vec::new(),
-            vectors: Vec::new(),
-            ..unit
-        });
+        eprintln!(
+            "havn-semantic: {} of {} pieces of the {what} left out of the index after {TRIES} failures",
+            unit.pieces.len() - unit.vectors.len(),
+            unit.pieces.len()
+        );
+        unit.pieces.truncate(unit.vectors.len());
+        self.add(unit);
     }
 
-    fn embed(&mut self, texts: &[&str], role: Role) -> Result<Vec<Vec<f32>>> {
+    /// Load the model unless it is loaded.
+    fn ready(&mut self) -> Result<()> {
         self.used = Instant::now();
         if self.model.is_none() {
             self.model = Some((self.load)()?);
@@ -372,6 +425,11 @@ impl Engine {
                 eprintln!("havn-semantic: model loaded, {rss}");
             }
         }
+        Ok(())
+    }
+
+    fn embed(&mut self, texts: &[&str], role: Role) -> Result<Vec<Vec<f32>>> {
+        self.ready()?;
         self.model.as_ref().expect("loaded").embed(texts, role)
     }
 
@@ -461,6 +519,7 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -470,11 +529,11 @@ mod tests {
     use crate::feed::testing::{Runtime, runtime};
 
     /// Vectors of a text's words, each word a direction: texts sharing
-    /// words are near. Fails its first `failing` calls, and waits `slow`
-    /// each.
+    /// words are near. Its calls numbered `failing` fail, and each waits
+    /// `slow`.
     struct Words {
         calls: Arc<AtomicU32>,
-        failing: u32,
+        failing: Range<u32>,
         slow: Duration,
     }
 
@@ -482,7 +541,7 @@ mod tests {
         fn embed(&self, texts: &[&str], _: Role) -> Result<Vec<Vec<f32>>> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(self.slow);
-            if call < self.failing {
+            if self.failing.contains(&call) {
                 bail!("the model failed");
             }
             Ok(texts
@@ -502,21 +561,43 @@ mod tests {
         }
     }
 
-    fn loader(failing: u32, slow: Duration) -> (Loader, Arc<AtomicU32>) {
+    /// A loader of [`Words`], whose loads numbered `unloadable` fail.
+    fn loader(
+        unloadable: Range<u32>,
+        failing: Range<u32>,
+        slow: Duration,
+    ) -> (Loader, Arc<AtomicU32>) {
         let calls = Arc::new(AtomicU32::new(0));
         let counted = Arc::clone(&calls);
+        let loads = AtomicU32::new(0);
         let load: Loader = Box::new(move || {
+            if unloadable.contains(&loads.fetch_add(1, Ordering::SeqCst)) {
+                bail!("no model");
+            }
             Ok(Box::new(Words {
                 calls: Arc::clone(&counted),
-                failing,
+                failing: failing.clone(),
                 slow,
             }) as Box<dyn Embedder>)
         });
         (load, calls)
     }
 
+    fn well() -> (Loader, Arc<AtomicU32>) {
+        loader(0..0, 0..0, Duration::ZERO)
+    }
+
     fn far() -> Instant {
         Instant::now() + Duration::from_secs(60)
+    }
+
+    fn files(root: &std::path::Path, load: Loader) -> Engine {
+        Engine::new(
+            Feed::Files(Files::new(root.to_path_buf())),
+            root.join(".havn/semantic/workspace.idx"),
+            load,
+        )
+        .expect("engine")
     }
 
     #[test]
@@ -530,14 +611,7 @@ mod tests {
         .expect("write");
         std::fs::write(root.join("old.md"), "the staging port is 6544").expect("write");
         std::fs::write(root.join("photo.jpg"), vec![0_u8; 8000]).expect("write");
-        let path = root.join(".havn/semantic/workspace.idx");
-        let (load, _) = loader(0, Duration::ZERO);
-        let mut engine = Engine::new(
-            Feed::Files(Files::new(root.to_path_buf())),
-            path.clone(),
-            load,
-        )
-        .expect("engine");
+        let mut engine = files(root, well().0);
         engine.look().expect("look");
         engine.work(far()).expect("work");
         assert!(!engine.busy(), "the photo, last, is done too");
@@ -553,7 +627,7 @@ mod tests {
         let found = engine.search("staging 6544", 5).expect("search");
         assert!(!found.contains("old.md"), "{found}");
         engine.save(true);
-        assert!(path.exists());
+        assert!(root.join(".havn/semantic/workspace.idx").exists());
 
         // Changed: its new text found, not its old.
         std::fs::write(root.join("trip.md"), "Hamburg in January").expect("write");
@@ -564,19 +638,31 @@ mod tests {
     }
 
     #[test]
+    fn what_changed_lately_goes_first_smallest_first() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        std::fs::write(root.join("a.md"), "first").expect("write");
+        let mut engine = files(root, well().0);
+        engine.look().expect("look");
+        engine.work(far()).expect("work");
+        std::fs::write(root.join("big.md"), "word ".repeat(400)).expect("write");
+        std::fs::write(root.join("small.md"), "two words").expect("write");
+        engine.look().expect("look");
+        assert_eq!(
+            engine.pending.iter().collect::<Vec<_>>(),
+            ["small.md", "big.md"]
+        );
+    }
+
+    #[test]
     fn a_search_waits_for_a_batch_not_a_source() {
         let dir = tempfile::tempdir().expect("dir");
         let lines: String = (0..400)
             .map(|n| format!("line {n} of a long log\n"))
             .collect();
         std::fs::write(dir.path().join("log.txt"), lines).expect("write");
-        let (load, calls) = loader(0, Duration::from_millis(30));
-        let mut engine = Engine::new(
-            Feed::Files(Files::new(dir.path().to_path_buf())),
-            dir.path().join("x.idx"),
-            load,
-        )
-        .expect("engine");
+        let (load, calls) = loader(0..0, 0..0, Duration::from_millis(30));
+        let mut engine = files(dir.path(), load);
         engine.look().expect("look");
         engine.work(Instant::now()).expect("work");
         assert_eq!(
@@ -590,13 +676,48 @@ mod tests {
         assert!(calls.load(Ordering::SeqCst) > 1);
     }
 
+    #[test]
+    fn a_model_that_does_not_load_passes_nothing_over() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("a.md"), "kestrel moved to neon").expect("write");
+        std::fs::write(dir.path().join("b.md"), "the staging port").expect("write");
+        let (load, _) = loader(0..5, 0..0, Duration::ZERO);
+        let mut engine = files(dir.path(), load);
+        engine.look().expect("look");
+        for _ in 0..5 {
+            assert!(engine.work(far()).is_err(), "no model yet");
+        }
+        engine.work(far()).expect("then it loads");
+        assert_eq!(engine.index.len(), 2, "both files, none passed over");
+    }
+
+    #[test]
+    fn a_batch_that_keeps_failing_keeps_what_was_embedded() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lines: String = (0..400)
+            .map(|n| format!("line {n} of a long log\n"))
+            .collect();
+        std::fs::write(dir.path().join("log.txt"), lines).expect("write");
+        std::fs::write(dir.path().join("zz.md"), "after the log ".repeat(1000)).expect("write");
+        // The first batch embeds; the second fails for good.
+        let (load, _) = loader(0..0, 1..u32::MAX, Duration::ZERO);
+        let mut engine = files(dir.path(), load);
+        engine.look().expect("look");
+        for _ in 0..TRIES {
+            assert!(engine.work(far()).is_err());
+        }
+        assert_eq!(engine.index.len(), embed::BATCH, "the first batch kept");
+        assert!(engine.index.sources.contains_key("log.txt"), "passed over");
+        assert!(engine.busy(), "the next file is still queued");
+    }
+
     fn chats(n: usize) -> Arc<Mutex<Runtime>> {
         let turns = (0..n)
             .map(|i| (format!("t{i:04}"), format!("turn {i} about kestrel")))
             .collect();
         Arc::new(Mutex::new(Runtime {
             chats: vec![("c1".into(), "work".into(), turns)],
-            failing: None,
+            ..Runtime::default()
         }))
     }
 
@@ -604,7 +725,7 @@ mod tests {
     fn a_chat_of_many_pages_is_indexed_whole_and_a_failure_loses_none() {
         let state = chats(feed::PAGE * 2 + 20);
         let dir = tempfile::tempdir().expect("dir");
-        let (load, _) = loader(2, Duration::ZERO);
+        let (load, _) = loader(0..0, 0..2, Duration::ZERO);
         let mut engine = Engine::new(
             Feed::Chats(runtime(Arc::clone(&state))),
             dir.path().join("chats.idx"),
@@ -634,16 +755,52 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_deleted_while_its_first_page_is_embedded_is_not_added() {
+        let state = chats(feed::PAGE);
+        let dir = tempfile::tempdir().expect("dir");
+        let mut engine = Engine::new(
+            Feed::Chats(runtime(Arc::clone(&state))),
+            dir.path().join("chats.idx"),
+            well().0,
+        )
+        .expect("engine");
+        engine.look().expect("look");
+        engine.work(Instant::now()).expect("one batch");
+        assert!(engine.current.is_some(), "the page is being embedded");
+        state.lock().expect("state").chats.clear();
+        let found = engine.search("kestrel", 5).expect("search");
+        assert_eq!(found, "(no matches)\n");
+        assert_eq!(engine.index.len(), 0);
+    }
+
+    #[test]
     fn an_index_that_does_not_open_is_made_again() {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("chats.idx");
         std::fs::write(&path, b"HSEM\x01\x01not an index").expect("write");
-        let (load, _) = loader(0, Duration::ZERO);
         let mut engine =
-            Engine::new(Feed::Chats(runtime(chats(3))), path, load).expect("starts anyway");
+            Engine::new(Feed::Chats(runtime(chats(3))), path, well().0).expect("starts anyway");
         assert_eq!(engine.index.len(), 0);
         engine.look().expect("look");
         engine.work(far()).expect("work");
         assert_eq!(engine.index.len(), 3);
+    }
+
+    #[test]
+    fn an_answer_without_its_list_is_refused_not_taken_as_empty() {
+        let state = chats(3);
+        let dir = tempfile::tempdir().expect("dir");
+        let mut engine = Engine::new(
+            Feed::Chats(runtime(Arc::clone(&state))),
+            dir.path().join("chats.idx"),
+            well().0,
+        )
+        .expect("engine");
+        engine.look().expect("look");
+        engine.work(far()).expect("work");
+        state.lock().expect("state").garbled = true;
+        assert!(engine.look().is_err());
+        assert_eq!(engine.index.len(), 3, "nothing taken out");
+        assert!(!engine.broken(), "a whole answer, though wrong");
     }
 }

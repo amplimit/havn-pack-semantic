@@ -173,6 +173,13 @@ fn run(mut engine: Engine, asked: &mpsc::Receiver<Search>) {
         eprintln!("havn-semantic: {e:#}");
     }
     loop {
+        // The owner's chats can no longer be asked for: exit, so the
+        // runtime's next start of the agent starts this server afresh.
+        if engine.broken() {
+            eprintln!("havn-semantic: the channel of the owner's chats is broken; exiting");
+            engine.save(true);
+            std::process::exit(1);
+        }
         let wait = if engine.busy() {
             Duration::ZERO
         } else {
@@ -230,8 +237,16 @@ fn serve(mode: Mode, searches: &mpsc::Sender<Search>) -> Result<()> {
         };
         // A notification, or an answer to a request of ours (there are
         // none), gets no answer.
-        let (Some(id), Some(method)) = (message.get("id").cloned(), message["method"].as_str())
-        else {
+        let Some(id) = message.get("id").cloned() else {
+            continue;
+        };
+        let Some(method) = message["method"].as_str() else {
+            if message.get("result").is_none() && message.get("error").is_none() {
+                write(
+                    &mut stdout,
+                    &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "a request has a method"}}),
+                )?;
+            }
             continue;
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
