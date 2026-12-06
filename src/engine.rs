@@ -465,7 +465,7 @@ impl Engine {
         let vector = self.embed(&[query], Role::Query)?.pop().unwrap_or_default();
         let mut out = String::new();
         let mut shown = HashSet::new();
-        for hit in self.index.search(query, &vector, limit * 2) {
+        for hit in self.index.search(query, &vector, limit) {
             if shown.len() >= limit {
                 break;
             }

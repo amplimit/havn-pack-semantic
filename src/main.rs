@@ -63,20 +63,23 @@ impl Mode {
                  language: a question in one language finds what was said in another, \
                  and names, numbers and code are matched as written. Use it when \
                  conversation_search finds nothing, or to find what was said in other \
-                 words. Give the whole question, as the person asked it, not a few \
-                 keywords: it is matched by meaning. Returns the nearest turns with their \
-                 chat, date and turn id, and an excerpt, nearest first; judge which answer \
-                 the question, as some may not. Pass an id to conversation_search's `turn` \
-                 to read the turns around it.",
+                 words. Give the whole question, as a sentence that stands on its own \
+                 (what \"it\" or \"that\" is said), not a few keywords: it is matched by \
+                 meaning. Returns the turns that match best, with their chat, date, turn \
+                 id and an excerpt, best first, also when none answers: judge which do, \
+                 and say so rather than guess when none does. Pass an id to \
+                 conversation_search's `turn` to read the turns around it.",
             ),
             Self::Workspace => (
                 "search_files",
                 "Search the text files of your workspace by meaning and by words, in any \
                  language: a question finds the passage that answers it though it uses \
                  other words, and names, numbers and code are matched as written. Give the \
-                 whole question, not a few keywords: it is matched by meaning. Returns the \
-                 nearest passages, each file with its lines and an excerpt, nearest first; \
-                 judge which answer the question, and read the file for the rest.",
+                 whole question, as a sentence that stands on its own, not a few keywords: \
+                 it is matched by meaning. Returns the passages that match best, each file \
+                 with its lines and an excerpt, best first, also when none answers: judge \
+                 which do, say so rather than guess when none does, and read the file for \
+                 the rest.",
             ),
         };
         json!({

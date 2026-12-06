@@ -2,7 +2,7 @@
 //! searched by meaning and by words together, and kept in a file,
 //! encrypted when a key is given.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -30,18 +30,15 @@ const CANDIDATES: usize = 50;
 /// Reciprocal rank fusion's constant.
 const FUSION_K: f32 = 60.0;
 
-/// When a record found by meaning alone is given: its cosine with the
-/// query at least `MEANING_FLOOR`, `MEANING_ONLY` of them at most, the
-/// nearest first. The model's cosines are close together, the more so
-/// across languages and for a few words: what answers a Chinese question
-/// about an English sentence was measured from 0.75 to 0.83, and as the
-/// second to fourth nearest for a query of two words, unrelated text from
-/// 0.70 to 0.79. Nor is the nearest a yardstick: the question itself, just
-/// asked in a chat, is near 0.97, and anything measured from it would leave
-/// the answers out. So the nearest few are given, for the agent to judge,
-/// and only text far from the query is left out.
+/// The cosine with the query a place found by meaning alone has at least;
+/// the nearest of those are given, as many as the search asks for. The
+/// model's cosines are close together, the more so across languages and
+/// for a few words: what answers a Chinese question about an English
+/// sentence was measured from 0.75 to 0.83, and as the second to fourth
+/// nearest for a query of two words, unrelated text from 0.70 to 0.79. So
+/// the nearest are given, for the agent to judge, and only text far from
+/// the query is left out.
 pub(crate) const MEANING_FLOOR: f32 = 0.70;
-const MEANING_ONLY: usize = 5;
 
 /// A record found by words is given when its keyword score is at least
 /// this share of the best.
@@ -290,15 +287,21 @@ impl Index {
         }
     }
 
-    /// The records nearest `query` (its vector `vector`) by meaning and by
-    /// words together, best first, at most `limit`; a record is given when
-    /// it is near by meaning or shares the query's words, as the constants
-    /// above say, and none when nothing is near.
+    /// The places nearest `query` (its vector `vector`) by meaning and by
+    /// words together, best first, at most `limit`, each once (a turn, or a
+    /// file's lines, cut into pieces is given by its best). A place is given
+    /// when it shares enough of the query's words, or is among the `limit`
+    /// nearest by meaning above [`MEANING_FLOOR`]: chosen by meaning, so that
+    /// text sharing a common word with the query does not take their place.
+    /// The question just asked, in the index as the owner's latest turn,
+    /// takes no part. Something is given even when nothing answers.
     pub fn search(&self, query: &str, vector: &[f32], limit: usize) -> Vec<Hit<'_>> {
+        let asked = self.asked();
         let mut by_meaning: Vec<(u32, f32)> = self
             .records
             .iter()
             .enumerate()
+            .filter(|(id, _)| !asked.contains(&(*id as u32)))
             .filter_map(|(id, r)| {
                 r.as_ref()
                     .map(|r| (id as u32, embed::similarity(vector, &r.vector)))
@@ -306,22 +309,59 @@ impl Index {
             .collect();
         by_meaning.sort_by(|a, b| b.1.total_cmp(&a.1));
         by_meaning.truncate(CANDIDATES);
+
+        let mut keyword = self.keyword_scores(query);
+        keyword.retain(|id, _| !asked.contains(id));
+        let best_words = keyword.values().fold(0.0_f32, |m, s| m.max(*s));
+        let by_words_enough = |id: &u32| {
+            keyword
+                .get(id)
+                .is_some_and(|w| *w > 0.0 && *w >= best_words * WORDS_SHARE)
+        };
+        // Only text sharing enough words ranks by them: one sharing a common
+        // word ("the", 什么) is not raised above what answers by meaning.
+        let mut by_words: Vec<(u32, f32)> = keyword
+            .iter()
+            .filter(|(id, _)| by_words_enough(id))
+            .map(|(id, s)| (*id, *s))
+            .collect();
+        by_words.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        by_words.truncate(CANDIDATES);
+
+        // The places given by meaning: the nearest, by their cosine alone.
+        let mut near_places = HashSet::new();
+        let mut near = HashSet::new();
+        for (id, cosine) in &by_meaning {
+            if *cosine < MEANING_FLOOR {
+                break;
+            }
+            let Some(record) = &self.records[*id as usize] else {
+                continue;
+            };
+            if by_words_enough(id) {
+                continue;
+            }
+            let place = place_of(record);
+            if near_places.len() >= limit && !near_places.contains(&place) {
+                break;
+            }
+            near_places.insert(place);
+            near.insert(*id);
+        }
         // Where the nearest are, not what they say: the agent's log is no
         // place for the owner's chats.
         if crate::debug() {
             for (id, cosine) in by_meaning.iter().take(8) {
                 if let Some(r) = &self.records[*id as usize] {
-                    eprintln!("havn-semantic: {cosine:.4} {:?}", r.place);
+                    let given = if near.contains(id) {
+                        "given"
+                    } else {
+                        "not given"
+                    };
+                    eprintln!("havn-semantic: {cosine:.4} {given} {:?}", r.place);
                 }
             }
         }
-        let cosines: HashMap<u32, f32> = by_meaning.iter().copied().collect();
-
-        let keyword = self.keyword_scores(query);
-        let best_words = keyword.values().fold(0.0_f32, |m, s| m.max(*s));
-        let mut by_words: Vec<(u32, f32)> = keyword.iter().map(|(id, s)| (*id, *s)).collect();
-        by_words.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        by_words.truncate(CANDIDATES);
 
         let mut fused: HashMap<u32, f32> = HashMap::new();
         for ranking in [&by_meaning, &by_words] {
@@ -331,26 +371,39 @@ impl Index {
         }
         let mut fused: Vec<(u32, f32)> = fused.into_iter().collect();
         fused.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let mut by_meaning_alone = 0;
+        let mut given = HashSet::new();
         fused
             .into_iter()
+            .filter(|(id, _)| by_words_enough(id) || near.contains(id))
             .filter_map(|(id, _)| {
                 let record = self.records[id as usize].as_ref()?;
-                let words = keyword.get(&id).copied().unwrap_or(0.0);
-                if words > 0.0 && words >= best_words * WORDS_SHARE {
-                    return Some(Hit { record });
-                }
-                let cosine = cosines
-                    .get(&id)
-                    .copied()
-                    .unwrap_or_else(|| embed::similarity(vector, &record.vector));
-                if cosine < MEANING_FLOOR || by_meaning_alone >= MEANING_ONLY {
-                    return None;
-                }
-                by_meaning_alone += 1;
-                Some(Hit { record })
+                given.insert(place_of(record)).then_some(Hit { record })
             })
             .take(limit)
+            .collect()
+    }
+
+    /// The pieces of the question just asked: the owner's latest turn, the
+    /// last of the chat written in last. A search of the chats is made
+    /// answering it, and it is in the index as what is newest is indexed
+    /// first; it says nothing of its answer, which is elsewhere.
+    fn asked(&self) -> HashSet<u32> {
+        let Some((chat, latest)) = self.sources.iter().max_by(|a, b| a.1.stamp.cmp(&b.1.stamp))
+        else {
+            return HashSet::new();
+        };
+        self.of_source
+            .get(chat)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|id| {
+                matches!(
+                    self.records.get(*id as usize),
+                    Some(Some(Record { place: Place::Turn { turn, role, .. }, .. }))
+                        if *turn == latest.stamp && role == "user"
+                )
+            })
             .collect()
     }
 
@@ -383,6 +436,14 @@ impl Index {
             }
         }
         scores
+    }
+}
+
+/// What a result is given once by: a turn, or a file's first line.
+fn place_of(record: &Record) -> String {
+    match &record.place {
+        Place::Turn { turn, .. } => format!("turn {turn}"),
+        Place::Lines { path, from, .. } => format!("{path}:{from}"),
     }
 }
 
@@ -448,9 +509,9 @@ mod tests {
         ] {
             index.add(record(source, "words", &near(share)));
         }
-        let hits = index.search("nothing shared", &axis(0), 10);
+        let hits = index.search("nothing shared", &axis(0), 5);
         let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
-        // The nearest five.
+        // The nearest five, as five are asked for.
         assert_eq!(sources, ["a", "b", "c", "d", "e"]);
     }
 
@@ -476,6 +537,82 @@ mod tests {
         let hits = index.search("nothing shared", &axis(0), 10);
         let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
         assert_eq!(sources, ["asked", "answer", "also"]);
+    }
+
+    /// A vector at cosine `share` with `axis(0)`.
+    fn at(share: f32) -> Vec<f32> {
+        let mut v = vec![0.0; embed::DIMENSIONS];
+        v[0] = share;
+        v[1] = (1.0 - share * share).sqrt();
+        v
+    }
+
+    /// Text sharing only a common word with the question is not raised
+    /// above what answers it by meaning alone.
+    #[test]
+    fn a_common_word_does_not_take_the_answers_place() {
+        let mut index = Index::default();
+        index.add(record("lessons", "cello cello lessons booked", &at(0.5)));
+        for n in 0..6 {
+            index.add(record(
+                &format!("noise{n}"),
+                &format!("the weather on the day {n}"),
+                &at(0.72),
+            ));
+        }
+        index.add(record("answer", "my niece plays it at school", &at(0.85)));
+        let hits = index.search("what is the cello", &axis(0), 3);
+        let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
+        assert!(sources.contains(&"answer"), "{sources:?}");
+        assert!(
+            sources.contains(&"lessons"),
+            "found by its word: {sources:?}"
+        );
+    }
+
+    #[test]
+    fn what_is_near_enough_is_given_and_what_is_far_is_not() {
+        let mut index = Index::default();
+        index.add(record("near", "words", &at(0.75)));
+        index.add(record("far", "words", &at(0.68)));
+        let hits = index.search("nothing shared", &axis(0), 5);
+        let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
+        assert_eq!(sources, ["near"]);
+    }
+
+    /// The owner's latest turn, the question being answered, is not given;
+    /// the same question asked before, in another chat, is.
+    #[test]
+    fn the_question_being_answered_is_left_out() {
+        let mut index = Index::default();
+        let turn = |chat: &str, turn: &str, role: &str, share: f32| Record {
+            source: chat.into(),
+            place: Place::Turn {
+                chat: chat.into(),
+                turn: turn.into(),
+                time: "2026-12-06T04:00:00Z".into(),
+                role: role.into(),
+            },
+            text: "what instrument does my niece learn".into(),
+            vector: embed::quantize(&at(share)),
+        };
+        index.add(turn("c0", "t1", "user", 0.96));
+        index.add(turn("c0", "t2", "assistant", 0.82));
+        index.add(turn("c1", "t3", "user", 0.97));
+        for (chat, stamp) in [("c0", "t2"), ("c1", "t3")] {
+            index.sources.insert(
+                chat.into(),
+                Source {
+                    stamp: stamp.into(),
+                    ..Source::default()
+                },
+            );
+        }
+        let hits = index.search("what instrument does my niece learn", &axis(0), 5);
+        let turns: Vec<String> = hits.iter().map(|h| place_of(h.record)).collect();
+        assert!(!turns.contains(&"turn t3".to_string()), "{turns:?}");
+        assert!(turns.contains(&"turn t1".to_string()), "{turns:?}");
+        assert!(turns.contains(&"turn t2".to_string()), "{turns:?}");
     }
 
     #[test]
