@@ -1,0 +1,29 @@
+[package]
+name = "havn-semantic"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Semantic search for Havn agents: their workspace and the owner's past chats, by meaning and keywords"
+repository = "https://github.com/amplimit/havn-pack-semantic"
+publish = false
+
+[dependencies]
+anyhow = "1"
+candle-core = "0.11"
+candle-nn = "0.11"
+candle-transformers = "0.11"
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
+hex = "0.4"
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true

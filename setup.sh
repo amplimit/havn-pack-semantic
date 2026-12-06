@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+#
+# havn-pack-semantic — host installer
+#
+# Installs, once on the host, for all havn agents on it:
+#   /usr/share/havn/mcp-servers/havn-semantic
+#                     the MCP server, a static binary of this repository's
+#                     release (or one given with --binary)
+#   /usr/share/havn/semantic/model-<revision>
+#                     multilingual-e5-small (MIT), pinned to one revision,
+#                     each file checked against its SHA-256;
+#                     /usr/share/havn/semantic/model is a link to it
+# Agents see /usr read-only, so no mount is needed. Every download is over
+# HTTPS and checked before it is used; each piece is made complete beside
+# its place and renamed into it. Idempotent: re-running keeps what matches.
+#
+# Usage: sudo ./setup.sh [--version vX.Y.Z] [--binary <path>]
+set -euo pipefail
+
+VERSION="v0.1.0"
+BINARY=""
+SHARE="${HAVN_PACK_SHARE:-/usr/share/havn}"
+REPO="amplimit/havn-pack-semantic"
+
+# The pinned model: intfloat/multilingual-e5-small at this revision.
+MODEL_REVISION="614241f622f53c4eeff9890bdc4f31cfecc418b3"
+MODEL_URL="https://huggingface.co/intfloat/multilingual-e5-small/resolve/$MODEL_REVISION"
+MODEL_FILES=(
+    "config.json 69137736cab8b8903a07fe8afaafdda25aac55415a12a55d1bffa9f581abf959"
+    "tokenizer.json 0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+    "model.safetensors 1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477"
+)
+# Free space the downloads and the install take, with room to spare.
+NEEDED_MB=1100
+WORK=""
+
+log() { printf '\033[1;36m[pack]\033[0m %s\n' "$*"; }
+err() { printf '\033[1;31m[pack]\033[0m %s\n' "$*" >&2; }
+cleanup() { if [ -n "$WORK" ]; then rm -rf "$WORK"; WORK=""; fi; }
+trap cleanup EXIT
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --version) VERSION="$2"; shift 2 ;;
+        --binary) BINARY="$2"; shift 2 ;;
+        *) err "unknown argument $1 (--version vX.Y.Z, --binary <path>)"; exit 1 ;;
+    esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+    err "this script writes under $SHARE — re-run with sudo"
+    exit 1
+fi
+for tool in curl tar sha256sum; do
+    command -v "$tool" >/dev/null 2>&1 || { err "missing: $tool"; exit 2; }
+done
+case "$(uname -m)" in
+    x86_64) TARGET="x86_64-unknown-linux-musl" ;;
+    aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;
+    *) err "unsupported arch: $(uname -m) (x86_64 and aarch64 only)"; exit 4 ;;
+esac
+mkdir -p "$SHARE/semantic" "$SHARE/mcp-servers"
+avail_kb="$(df -Pk "$SHARE" | awk 'NR == 2 {print $4}')"
+if [ "$avail_kb" -lt $((NEEDED_MB * 1024)) ]; then
+    err "only $((avail_kb / 1024)) MB free under $SHARE — the install needs about $NEEDED_MB MB"
+    exit 5
+fi
+WORK="$(mktemp -d "$SHARE/semantic/.setup.XXXXXX")"
+
+# Download $1 to $2 over HTTPS only.
+fetch() {
+    log "fetching $1"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 "$1" -o "$2"
+}
+# Check file $1 against SHA-256 $2.
+check() {
+    if ! echo "$2  $1" | sha256sum -c --status; then
+        err "SHA-256 mismatch for $(basename "$1") — expected $2, got $(sha256sum "$1" | cut -d' ' -f1). Nothing was installed."
+        exit 6
+    fi
+}
+
+# The model, unless this revision is installed whole.
+model_dir="$SHARE/semantic/model-${MODEL_REVISION:0:12}"
+whole=1
+for entry in "${MODEL_FILES[@]}"; do
+    read -r name sha <<<"$entry"
+    if ! { [ -f "$model_dir/$name" ] && echo "$sha  $model_dir/$name" | sha256sum -c --status; }; then
+        whole=0
+    fi
+done
+if [ "$whole" -eq 1 ]; then
+    log "the model is installed: $model_dir"
+else
+    mkdir -p "$WORK/model"
+    for entry in "${MODEL_FILES[@]}"; do
+        read -r name sha <<<"$entry"
+        fetch "$MODEL_URL/$name" "$WORK/model/$name"
+        check "$WORK/model/$name" "$sha"
+    done
+    chmod 0755 "$WORK/model"
+    chmod 0644 "$WORK/model"/*
+    rm -rf "$model_dir"
+    mv "$WORK/model" "$model_dir"
+    log "installed the model: $model_dir"
+fi
+ln -sfn "$(basename "$model_dir")" "$WORK/model-link"
+mv -T "$WORK/model-link" "$SHARE/semantic/model"
+
+# The binary: one given, or the release's, checked against its .sha256.
+if [ -n "$BINARY" ]; then
+    cp "$BINARY" "$WORK/havn-semantic"
+else
+    asset="havn-semantic-$TARGET.tar.gz"
+    base="https://github.com/$REPO/releases/download/$VERSION"
+    fetch "$base/$asset" "$WORK/$asset"
+    fetch "$base/$asset.sha256" "$WORK/$asset.sha256"
+    check "$WORK/$asset" "$(cut -d' ' -f1 "$WORK/$asset.sha256")"
+    tar -xzf "$WORK/$asset" -C "$WORK" havn-semantic
+fi
+chmod 0755 "$WORK/havn-semantic"
+"$WORK/havn-semantic" --version >/dev/null || { err "the binary does not run here"; exit 7; }
+mv "$WORK/havn-semantic" "$SHARE/mcp-servers/havn-semantic"
+log "installed $("$SHARE/mcp-servers/havn-semantic" --version): $SHARE/mcp-servers/havn-semantic"
+
+cat <<EOF
+
+Done. To use it, in an agent's own MCP settings (the dashboard's MCP
+section, or its policy), with can_use_mcp on:
+
+  "semantic-files": { "binary": "havn-semantic", "args": ["workspace"] }
+  "semantic-chats": { "binary": "havn-semantic", "args": ["chats"], "chats": true }
+
+then restart the agent. See README.md for what each does and what it costs.
+EOF
