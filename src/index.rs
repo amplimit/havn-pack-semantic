@@ -40,8 +40,8 @@ const FUSION_K: f32 = 60.0;
 /// the query is left out.
 pub(crate) const MEANING_FLOOR: f32 = 0.70;
 
-/// A record found by words is given when its keyword score is at least
-/// this share of the best.
+/// A record found by words is given when it has a rare word of the query,
+/// or covers at least this share of the query by its words' idf.
 const WORDS_SHARE: f32 = 0.5;
 
 /// BM25's constants.
@@ -88,6 +88,19 @@ struct Saved {
     model: String,
     sources: BTreeMap<String, Source>,
     records: Vec<Record>,
+}
+
+/// How records match a query's words.
+#[derive(Default)]
+struct Words {
+    /// BM25 of each record with any of them, to rank by.
+    scores: HashMap<u32, f32>,
+    /// The records with a rare one: a name, a number, an identifier.
+    rare: HashSet<u32>,
+    /// The idf of those each record has, and of all of them, words no
+    /// record has included: how much of the query a record covers.
+    covered: HashMap<u32, f32>,
+    total: f32,
 }
 
 /// A record found.
@@ -310,16 +323,22 @@ impl Index {
         by_meaning.sort_by(|a, b| b.1.total_cmp(&a.1));
         by_meaning.truncate(CANDIDATES);
 
-        // A record shares enough words when it scores a share of what the
-        // query's own words score, not of the best record: with no record
-        // sharing the question's telling words (a question in another
-        // language), the best shares only a common one.
-        let (mut keyword, full) = self.keyword_scores(query);
+        // A record shares enough words when it has one of the query's rare
+        // words (a name, a number, an identifier), or covers a share of the
+        // query by its words' idf, those no record has included: not a
+        // share of the best record, which with no record sharing the
+        // question's telling words (a question in another language) shares
+        // only a common one.
+        let words = self.words(query);
+        let mut keyword = words.scores;
         keyword.retain(|id, _| !asked.contains(id));
         let by_words_enough = |id: &u32| {
-            keyword
-                .get(id)
-                .is_some_and(|w| *w > 0.0 && *w >= full * WORDS_SHARE)
+            keyword.contains_key(id)
+                && (words.rare.contains(id)
+                    || words
+                        .covered
+                        .get(id)
+                        .is_some_and(|c| *c >= words.total * WORDS_SHARE))
         };
         // Only text sharing enough words ranks by them: one sharing a common
         // word ("the", 什么) is not raised above what answers by meaning.
@@ -333,10 +352,9 @@ impl Index {
 
         // The places given by meaning: the nearest, by their cosine alone,
         // but for those given by their words.
-        let worded: HashSet<String> = keyword
-            .keys()
-            .filter(|id| by_words_enough(id))
-            .filter_map(|id| self.records[*id as usize].as_ref().map(place_of))
+        let worded: HashSet<String> = by_words
+            .iter()
+            .filter_map(|(id, _)| self.records[*id as usize].as_ref().map(place_of))
             .collect();
         let mut near_places = HashSet::new();
         let mut near = HashSet::new();
@@ -399,7 +417,9 @@ impl Index {
     /// answering it, and it is in the index as what is newest is indexed
     /// first; it says nothing of its answer, which is elsewhere. Asked to
     /// answer again, the agent answers that same turn, which is still the
-    /// latest of the owner's though the earlier answer came after it.
+    /// latest of the owner's though the earlier answer came after it. (A
+    /// question not yet indexed leaves out the owner's turn before it, if
+    /// recent; one asked again after ten minutes is given.)
     fn asked(&self) -> HashSet<u32> {
         const WITHIN: u64 = 10 * 60 * 1000;
         let latest = self
@@ -407,16 +427,19 @@ impl Index {
             .iter()
             .flatten()
             .filter_map(|r| match &r.place {
-                Place::Turn { turn, role, .. } if role == "user" => Some(turn.as_str()),
+                Place::Turn { turn, role, .. } if role == "user" => {
+                    written_at(turn).map(|at| (at, turn.as_str()))
+                }
                 Place::Turn { .. } | Place::Lines { .. } => None,
             })
             .max();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        // Within ten minutes, and not after a minute from now.
         let Some(latest) = latest
-            .filter(|turn| written_at(turn).is_some_and(|at| now.saturating_sub(at) <= WITHIN))
-            .map(str::to_string)
+            .filter(|(at, _)| *at <= now + 60 * 1000 && now.saturating_sub(*at) <= WITHIN)
+            .map(|(_, turn)| turn.to_string())
         else {
             return HashSet::new();
         };
@@ -430,25 +453,20 @@ impl Index {
             .collect()
     }
 
-    /// BM25 of each record with any word of `query`, and of a record that
-    /// had each of the query's words once and nothing else (as if each word
-    /// none has were in one record): what a record's share is of.
-    fn keyword_scores(&self, query: &str) -> (HashMap<u32, f32>, f32) {
-        let mut scores = HashMap::new();
-        let mut full = 0.0;
+    /// How records match the words of `query`.
+    fn words(&self, query: &str) -> Words {
+        let mut found = Words::default();
         if self.live == 0 {
-            return (scores, full);
+            return found;
         }
         let mut words = text::words(query);
         words.sort();
         words.dedup();
         let n = self.live as f32;
         let average = self.total_length as f32 / n;
-        let asked_length = words.len() as f32;
+        // In two records at most, or one in two hundred.
+        let rare = (self.live / 200).max(2);
         for word in words {
-            // A word no record has counts in the query's own score too: a
-            // record sharing only "the" with a question whose telling words
-            // nothing has shares little of it.
             let live: Vec<&(u32, u16)> = self
                 .postings
                 .get(&word)
@@ -458,25 +476,33 @@ impl Index {
                 .collect();
             let df = live.len() as f32;
             let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
-            full += idf * (K1 + 1.0) / (1.0 + K1 * (1.0 - B + B * asked_length / average));
-            for (id, count) in live {
+            // A word no record has counts in what is covered of the query
+            // too: a record sharing only "the" with a question whose telling
+            // words nothing has covers little of it.
+            found.total += idf;
+            for (id, count) in &live {
                 let tf = f32::from(*count);
                 let length = self.lengths[*id as usize] as f32;
                 let score = idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * length / average));
-                *scores.entry(*id).or_default() += score;
+                *found.scores.entry(*id).or_default() += score;
+                *found.covered.entry(*id).or_default() += idf;
+                if live.len() <= rare {
+                    found.rare.insert(*id);
+                }
             }
         }
-        (scores, full)
+        found
     }
 }
 
 /// When turn `id` was written, in milliseconds since the epoch: Havn's turn
-/// ids are UUIDv7s, which begin with it.
+/// ids are UUIDv7s, which begin with it. None for an id of another kind.
 fn written_at(id: &str) -> Option<u64> {
-    let hex: String = id.chars().filter(|c| *c != '-').take(12).collect();
-    (hex.len() == 12)
-        .then(|| u64::from_str_radix(&hex, 16).ok())
-        .flatten()
+    let hex: String = id.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || hex.as_bytes()[12] != b'7' {
+        return None;
+    }
+    u64::from_str_radix(&hex[..12], 16).ok()
 }
 
 /// What a result is given once by: a turn, or a file's first line.
@@ -592,7 +618,7 @@ mod tests {
                 ));
             }
             if telling {
-                index.add(record("lessons", "cello cello lessons booked", &at(0.5)));
+                index.add(record("lessons", "cello lessons booked", &at(0.5)));
             }
             for n in 0..6 {
                 index.add(record(
@@ -610,6 +636,31 @@ mod tests {
                 if telling { "lessons" } else { "answer" },
                 "{sources:?}"
             );
+        }
+    }
+
+    /// A name is found by its word, mentioned once in a long record, asked
+    /// for alone or in a whole question whose other words no record has.
+    #[test]
+    fn a_name_is_found_by_its_word() {
+        let mut index = Index::default();
+        for n in 0..20 {
+            index.add(record(
+                &format!("chat{n}"),
+                "we talked about the weather and the trains today",
+                &at(0.3),
+            ));
+        }
+        let long = format!(
+            "{} we will be in Rotterdam for the fair {}",
+            "filler words here ".repeat(20),
+            "more filler ".repeat(20)
+        );
+        index.add(record("trip", &long, &at(0.3)));
+        for query in ["rotterdam", "我上次说的 Rotterdam 那个展会是几号"] {
+            let hits = index.search(query, &axis(0), 3);
+            let sources: Vec<&str> = hits.iter().map(|h| h.record.source.as_str()).collect();
+            assert_eq!(sources, ["trip"], "{query}");
         }
     }
 
