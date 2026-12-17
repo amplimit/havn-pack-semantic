@@ -1,6 +1,6 @@
 # lanting-pack-semantic
 
-Lanting was called Havn up to its release 0.3.8, and this repository was `havn-pack-semantic`. This release works with Lanting 0.4.0 and later; the versions this README names before 0.4.0 are Havn's.
+Lanting was called Havn up to its release 0.3.8, and this repository was `havn-pack-semantic`. This release works with Lanting 0.4.0 and later; the gateway versions this README names before 0.4.0 are Havn's.
 
 Search by meaning for [Lanting](https://github.com/amplimit/lanting) agents: the text files of an agent's workspace, and its owner's past chats, in any language. Lanting's core searches by keyword ([amplimit/lanting#428](https://github.com/amplimit/lanting/issues/428)); this pack adds what keywords miss: a question in Chinese finds what was said in English, and "what broke last time" finds "the outage was an expired certificate".
 

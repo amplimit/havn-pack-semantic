@@ -17,7 +17,7 @@
 # Usage: sudo ./setup.sh [--version vX.Y.Z] [--binary <path>]
 set -euo pipefail
 
-VERSION="v0.1.0"
+VERSION="v0.2.0"
 BINARY=""
 SHARE="${LANTING_PACK_SHARE:-/usr/share/lanting}"
 REPO="amplimit/lanting-pack-semantic"
