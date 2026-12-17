@@ -176,13 +176,13 @@ mod tests {
         assert!((similarity(&a, &quantize(&b)) + 1.0).abs() < 0.01);
     }
 
-    /// Run with the model in `HAVN_SEMANTIC_MODEL` (a directory): a
+    /// Run with the model in `LANTING_SEMANTIC_MODEL` (a directory): a
     /// question in Chinese is nearer what was said in English about it
     /// than to another English sentence.
     #[test]
     #[ignore = "needs the model files"]
     fn a_question_finds_its_answer_in_another_language() {
-        let dir = std::env::var("HAVN_SEMANTIC_MODEL").expect("HAVN_SEMANTIC_MODEL");
+        let dir = std::env::var("LANTING_SEMANTIC_MODEL").expect("LANTING_SEMANTIC_MODEL");
         let model = Model::load(Path::new(&dir)).expect("model");
         let question = model
             .embed(&["我 12 月那次出差是去哪里？"], Role::Query)

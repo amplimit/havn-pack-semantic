@@ -1,10 +1,10 @@
 [package]
-name = "havn-semantic"
-version = "0.1.0"
+name = "lanting-semantic"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Semantic search for Havn agents: their workspace and the owner's past chats, by meaning and keywords"
-repository = "https://github.com/amplimit/havn-pack-semantic"
+description = "Semantic search for Lanting agents: their workspace and the owner's past chats, by meaning and keywords"
+repository = "https://github.com/amplimit/lanting-pack-semantic"
 publish = false
 
 [dependencies]

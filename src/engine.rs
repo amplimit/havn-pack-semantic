@@ -28,7 +28,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// How long a search indexes before it answers, at most, past the batch
 /// under way: what was just said or written is found, the rest of a
-/// backlog is indexed afterwards. Well within Havn's 60 seconds a call.
+/// backlog is indexed afterwards. Well within Lanting's 60 seconds a call.
 const BEFORE_SEARCH: Duration = Duration::from_secs(10);
 
 /// Times a source may fail to be read, or a batch of it to be embedded
@@ -94,11 +94,11 @@ impl Engine {
             Feed::Files(_) => None,
         };
         let index = Index::open(&path, key.as_ref()).unwrap_or_else(|e| {
-            eprintln!("havn-semantic: {e:#}; indexing again");
+            eprintln!("lanting-semantic: {e:#}; indexing again");
             Index::default()
         });
         eprintln!(
-            "havn-semantic: {} pieces of {} sources indexed in {}",
+            "lanting-semantic: {} pieces of {} sources indexed in {}",
             index.len(),
             index.sources.len(),
             path.display()
@@ -245,7 +245,7 @@ impl Engine {
                                 self.pending.push_front(source);
                             } else {
                                 eprintln!(
-                                    "havn-semantic: {source} could not be read {TRIES} times; left until the feed is next looked at"
+                                    "lanting-semantic: {source} could not be read {TRIES} times; left until the feed is next looked at"
                                 );
                             }
                             return Err(e);
@@ -406,7 +406,7 @@ impl Engine {
             Feed::Files(_) => format!("file {}", unit.source),
         };
         eprintln!(
-            "havn-semantic: {} of {} pieces of the {what} left out of the index after {TRIES} failures",
+            "lanting-semantic: {} of {} pieces of the {what} left out of the index after {TRIES} failures",
             unit.pieces.len() - unit.vectors.len(),
             unit.pieces.len()
         );
@@ -425,7 +425,7 @@ impl Engine {
                     .lines()
                     .find(|l| l.starts_with("VmRSS"))
                     .unwrap_or_default();
-                eprintln!("havn-semantic: model loaded, {rss}");
+                eprintln!("lanting-semantic: model loaded, {rss}");
             }
         }
         Ok(())
@@ -444,7 +444,7 @@ impl Engine {
         }
         match self.index.save(&self.path, self.key.as_ref()) {
             Ok(()) => self.unsaved = false,
-            Err(e) => eprintln!("havn-semantic: saving the index: {e:#}"),
+            Err(e) => eprintln!("lanting-semantic: saving the index: {e:#}"),
         }
         self.saved = Instant::now();
     }
@@ -460,7 +460,7 @@ impl Engine {
     pub fn search(&mut self, query: &str, limit: usize) -> Result<String> {
         self.look()?;
         if let Err(e) = self.work(Instant::now() + BEFORE_SEARCH) {
-            eprintln!("havn-semantic: {e:#}");
+            eprintln!("lanting-semantic: {e:#}");
         }
         let vector = self.embed(&[query], Role::Query)?.pop().unwrap_or_default();
         let mut out = String::new();
@@ -597,7 +597,7 @@ mod tests {
     fn files(root: &std::path::Path, load: Loader) -> Engine {
         Engine::new(
             Feed::Files(Files::new(root.to_path_buf())),
-            root.join(".havn/semantic/workspace.idx"),
+            root.join(".lanting/semantic/workspace.idx"),
             load,
         )
         .expect("engine")
@@ -630,7 +630,7 @@ mod tests {
         let found = engine.search("staging 6544", 5).expect("search");
         assert!(!found.contains("old.md"), "{found}");
         engine.save(true);
-        assert!(root.join(".havn/semantic/workspace.idx").exists());
+        assert!(root.join(".lanting/semantic/workspace.idx").exists());
 
         // Changed: its new text found, not its old.
         std::fs::write(root.join("trip.md"), "Hamburg in January").expect("write");

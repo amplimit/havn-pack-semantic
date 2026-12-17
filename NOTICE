@@ -1,4 +1,4 @@
-havn-pack-semantic
+lanting-pack-semantic
 Copyright 2026 Amplimit
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
@@ -10,7 +10,7 @@ third-party Rust crates, each under its own licence (MIT or Apache-2.0;
 ------------------------------------------------------------------------
 multilingual-e5-small, revision 614241f622f53c4eeff9890bdc4f31cfecc418b3,
 downloaded by setup.sh from Hugging Face into
-/usr/share/havn/semantic/model-614241f622f5; not shipped in this
+/usr/share/lanting/semantic/model-614241f622f5; not shipped in this
 repository. Its config.json, tokenizer.json and model.safetensors are
 installed unchanged. Its model card gives its licence as MIT, whose text
 follows.

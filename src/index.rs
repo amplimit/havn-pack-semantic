@@ -146,7 +146,7 @@ impl Index {
             .with_context(|| format!("reading {}", path.display()))?;
         if bytes.len() < 6 || &bytes[..4] != MAGIC || bytes[5] != FORMAT {
             eprintln!(
-                "havn-semantic: {} is of another format, indexing again",
+                "lanting-semantic: {} is of another format, indexing again",
                 path.display()
             );
             return Ok(Self::default());
@@ -169,7 +169,7 @@ impl Index {
             }
             _ => {
                 eprintln!(
-                    "havn-semantic: {} is encrypted otherwise, indexing again",
+                    "lanting-semantic: {} is encrypted otherwise, indexing again",
                     path.display()
                 );
                 return Ok(Self::default());
@@ -178,7 +178,7 @@ impl Index {
         let saved: Saved = postcard::from_bytes(&body).context("reading the index")?;
         let mut index = Self::default();
         if saved.model != MODEL {
-            eprintln!("havn-semantic: the index is of another model, indexing again");
+            eprintln!("lanting-semantic: the index is of another model, indexing again");
             return Ok(index);
         }
         index.sources = saved.sources;
@@ -220,7 +220,7 @@ impl Index {
         if let Some(dir) = path.parent() {
             // The agent's tools write the workspace: a link put in the place
             // of the index's directory, or of the one it is in
-            // (`.havn/semantic`), is not written through.
+            // (`.lanting/semantic`), is not written through.
             let linked =
                 |d: &Path| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_symlink());
             let above = dir.parent().unwrap_or(dir);
@@ -387,7 +387,7 @@ impl Index {
                     } else {
                         "not given"
                     };
-                    eprintln!("havn-semantic: {cosine:.4} {given} {:?}", r.place);
+                    eprintln!("lanting-semantic: {cosine:.4} {given} {:?}", r.place);
                 }
             }
         }
@@ -502,7 +502,7 @@ impl Index {
     }
 }
 
-/// When turn `id` was written, in milliseconds since the epoch: Havn's turn
+/// When turn `id` was written, in milliseconds since the epoch: Lanting's turn
 /// ids are UUIDv7s, which begin with it. None for an id of another kind.
 fn written_at(id: &str) -> Option<u64> {
     let hex: String = id.chars().filter(|c| *c != '-').collect();
@@ -728,7 +728,7 @@ mod tests {
         assert_eq!(sources, ["near"]);
     }
 
-    /// A turn id as Havn makes them, a UUIDv7 of `ago` milliseconds ago.
+    /// A turn id as Lanting makes them, a UUIDv7 of `ago` milliseconds ago.
     fn turn_id(ago: u64, n: u16) -> String {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

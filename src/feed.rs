@@ -70,7 +70,7 @@ const SKIPPED: &[&str] = &[
     "build",
 ];
 
-/// The owner's chats, over the descriptor named in `HAVN_CHATS_FD`.
+/// The owner's chats, over the descriptor named in `LANTING_CHATS_FD`.
 pub struct Chats {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -81,10 +81,10 @@ pub struct Chats {
 
 impl Chats {
     pub fn open() -> Result<Self> {
-        let fd: i32 = std::env::var("HAVN_CHATS_FD")
-            .context("HAVN_CHATS_FD is not set: give this server the owner's chats (`chats: true` in the agent's own MCP settings)")?
+        let fd: i32 = std::env::var("LANTING_CHATS_FD")
+            .context("LANTING_CHATS_FD is not set: give this server the owner's chats (`chats: true` in the agent's own MCP settings)")?
             .parse()
-            .context("HAVN_CHATS_FD is not a descriptor")?;
+            .context("LANTING_CHATS_FD is not a descriptor")?;
         // SAFETY: the runtime started this process with that descriptor
         // open, one end of a socket pair, which nothing else in it owns.
         let writer = unsafe { UnixStream::from_raw_fd(fd) };
@@ -399,8 +399,8 @@ mod tests {
         let root = dir.path();
         std::fs::write(root.join("notes.md"), "Kestrel moved to Neon\n").expect("write");
         std::fs::write(root.join("big.txt"), "x".repeat(4000)).expect("write");
-        std::fs::create_dir_all(root.join(".havn/semantic")).expect("dir");
-        std::fs::write(root.join(".havn/semantic/x.idx"), "index").expect("write");
+        std::fs::create_dir_all(root.join(".lanting/semantic")).expect("dir");
+        std::fs::write(root.join(".lanting/semantic/x.idx"), "index").expect("write");
         std::fs::create_dir_all(root.join("node_modules/a")).expect("dir");
         std::fs::write(root.join("node_modules/a/i.js"), "x").expect("write");
         std::fs::write(root.join("photo.jpg"), [0xff, 0xd8, 0x00, 0x10]).expect("write");
