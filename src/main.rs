@@ -149,7 +149,9 @@ fn main() -> Result<()> {
     let workspace = std::env::var_os("LANTING_WORKSPACE")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .context("LANTING_WORKSPACE is not set to a path: this server needs Lanting 0.4.0 or later")?;
+        .context(
+            "LANTING_WORKSPACE is not set to a path: this server needs Lanting 0.4.0 or later",
+        )?;
     let (feed, file) = match mode {
         Mode::Chats => {
             // Nothing of this process (its memory, its descriptor of the
