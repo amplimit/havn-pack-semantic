@@ -25,7 +25,7 @@ env:
 
 jobs:
   version:
-    # The pack is versioned on its own; its README says the Havn it needs.
+    # The pack is versioned on its own; its README says the Lanting it needs.
     # Before tagging, set `[package] version` to X.Y.Z and refresh
     # Cargo.lock (`cargo update -w`).
     name: tag matches crate version
@@ -98,7 +98,7 @@ jobs:
 
       - name: verify the binary is fully static
         run: |
-          bin="target/${{ matrix.target }}/release/havn-semantic"
+          bin="target/${{ matrix.target }}/release/lanting-semantic"
           file "$bin"
           file "$bin" | grep -q "statically linked" \
             || { echo "::error::$bin is not statically linked"; exit 1; }
@@ -110,10 +110,10 @@ jobs:
         id: pkg
         run: |
           triple="${{ matrix.target }}"
-          asset="havn-semantic-${triple}.tar.gz"
+          asset="lanting-semantic-${triple}.tar.gz"
           mkdir -p dist
           tar -czf "dist/${asset}" \
-            -C "target/${triple}/release" havn-semantic \
+            -C "target/${triple}/release" lanting-semantic \
             -C "${GITHUB_WORKSPACE}" LICENSE NOTICE
           ( cd dist && sha256sum "${asset}" > "${asset}.sha256" )
           echo "asset=${asset}" >> "$GITHUB_OUTPUT"

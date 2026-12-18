@@ -67,7 +67,7 @@ jobs:
             [ -f "model/$name" ] || curl --proto '=https' -fsSL --retry 3 "$url/$name" -o "model/$name"
             echo "$sha  model/$name" | sha256sum -c
           done
-      - run: HAVN_SEMANTIC_MODEL=model cargo test --locked --release -- --ignored
+      - run: LANTING_SEMANTIC_MODEL=model cargo test --locked --release -- --ignored
 
   musl:
     # The release binaries are static musl builds; this keeps a tag from

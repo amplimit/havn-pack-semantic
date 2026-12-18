@@ -1,15 +1,15 @@
-//! `havn-semantic`: an MCP server of a Havn agent that searches by meaning
+//! `lanting-semantic`: an MCP server of a Lanting agent that searches by meaning
 //! and by words, in any language.
 //!
-//! - `havn-semantic workspace`: the text files of the agent's workspace;
-//! - `havn-semantic chats`: the owner's past chats, which the agent's
+//! - `lanting-semantic workspace`: the text files of the agent's workspace;
+//! - `lanting-semantic chats`: the owner's past chats, which the agent's
 //!   runtime gives a server set `chats: true` over a descriptor of its own.
 //!
 //! It keeps its index in the agent's workspace, which the runtime names in
-//! `HAVN_WORKSPACE`, under
-//! `.havn/semantic/`; the chats' encrypted with the key the runtime keeps
+//! `LANTING_WORKSPACE`, under
+//! `.lanting/semantic/`; the chats' encrypted with the key the runtime keeps
 //! for it. `--model <dir>` is the model's directory
-//! (`/usr/share/havn/semantic/model` by default, which agents see
+//! (`/usr/share/lanting/semantic/model` by default, which agents see
 //! read-only); `--threads <n>` the threads it computes on (half the CPUs,
 //! from one to four, by default).
 
@@ -30,9 +30,9 @@ use serde_json::{Value, json};
 use crate::embed::{Embedder, Model};
 use crate::engine::{Engine, Feed, Loader};
 
-const USAGE: &str = "havn-semantic workspace|chats [--model <dir>] [--threads <n>]";
+const USAGE: &str = "lanting-semantic workspace|chats [--model <dir>] [--threads <n>]";
 
-const DEFAULT_MODEL: &str = "/usr/share/havn/semantic/model";
+const DEFAULT_MODEL: &str = "/usr/share/lanting/semantic/model";
 
 /// Results a search gives by default, and at most.
 const LIMIT: u64 = 5;
@@ -97,11 +97,11 @@ impl Mode {
     }
 }
 
-/// Whether `HAVN_SEMANTIC_DEBUG` is set: what a search weighed, and the
+/// Whether `LANTING_SEMANTIC_DEBUG` is set: what a search weighed, and the
 /// memory the model takes, go to stderr.
 pub fn debug() -> bool {
     static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DEBUG.get_or_init(|| std::env::var_os("HAVN_SEMANTIC_DEBUG").is_some())
+    *DEBUG.get_or_init(|| std::env::var_os("LANTING_SEMANTIC_DEBUG").is_some())
 }
 
 struct Search {
@@ -129,7 +129,7 @@ fn main() -> Result<()> {
                     .context("--threads takes a number above 0")?;
             }
             "--version" => {
-                println!("havn-semantic {}", env!("CARGO_PKG_VERSION"));
+                println!("lanting-semantic {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             other => {
@@ -143,13 +143,15 @@ fn main() -> Result<()> {
     // SAFETY: no other thread runs yet. candle computes on as many threads
     // as this says, as rayon does.
     unsafe { std::env::set_var("RAYON_NUM_THREADS", threads.to_string()) };
-    // The runtime names the agent's workspace. Without it (a Havn before
+    // The runtime names the agent's workspace. Without it (a Lanting before
     // 0.3.3) the working directory is no workspace: the gateway's own, or
     // `/`, is not to be walked or written.
-    let workspace = std::env::var_os("HAVN_WORKSPACE")
+    let workspace = std::env::var_os("LANTING_WORKSPACE")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .context("HAVN_WORKSPACE is not set to a path: this server needs Havn 0.3.3 or later")?;
+        .context(
+            "LANTING_WORKSPACE is not set to a path: this server needs Lanting 0.4.0 or later",
+        )?;
     let (feed, file) = match mode {
         Mode::Chats => {
             // Nothing of this process (its memory, its descriptor of the
@@ -163,7 +165,7 @@ fn main() -> Result<()> {
             "workspace.idx",
         ),
     };
-    let path = workspace.join(".havn/semantic").join(file);
+    let path = workspace.join(".lanting/semantic").join(file);
     let load: Loader = Box::new(move || Ok(Box::new(Model::load(&model)?) as Box<dyn Embedder>));
     let engine = Engine::new(feed, path, load)?;
 
@@ -178,13 +180,13 @@ fn main() -> Result<()> {
 /// Index in the background, and answer each search as it comes.
 fn run(mut engine: Engine, asked: &mpsc::Receiver<Search>) {
     if let Err(e) = engine.look() {
-        eprintln!("havn-semantic: {e:#}");
+        eprintln!("lanting-semantic: {e:#}");
     }
     loop {
         // The owner's chats can no longer be asked for: exit, so the
         // runtime's next start of the agent starts this server afresh.
         if engine.broken() {
-            eprintln!("havn-semantic: the channel of the owner's chats is broken; exiting");
+            eprintln!("lanting-semantic: the channel of the owner's chats is broken; exiting");
             engine.save(true);
             std::process::exit(1);
         }
@@ -208,7 +210,7 @@ fn run(mut engine: Engine, asked: &mpsc::Receiver<Search>) {
                 engine.save(false);
                 engine.rest();
                 if let Err(e) = step {
-                    eprintln!("havn-semantic: {e:#}");
+                    eprintln!("lanting-semantic: {e:#}");
                     // Not again at once: at the next search, or a while on.
                     if let Ok(search) = asked.recv_timeout(BACK_OFF) {
                         let _ = search
@@ -268,7 +270,7 @@ fn serve(mode: Mode, searches: &mpsc::Sender<Search>) -> Result<()> {
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "havn-semantic", "version": env!("CARGO_PKG_VERSION")}
+                    "serverInfo": {"name": "lanting-semantic", "version": env!("CARGO_PKG_VERSION")}
                 }))
             }
             "ping" => Ok(json!({})),
@@ -315,7 +317,7 @@ fn call(params: &Value, searches: &mpsc::Sender<Search>) -> Value {
         None => {
             // The worker is gone: exit, so the runtime starts this server
             // again with the agent, rather than answer nothing for good.
-            eprintln!("havn-semantic: the indexing thread stopped");
+            eprintln!("lanting-semantic: the indexing thread stopped");
             std::process::exit(1);
         }
     }

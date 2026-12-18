@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 #
-# havn-pack-semantic — host installer
+# lanting-pack-semantic — host installer
 #
-# Installs, once on the host, for all havn agents on it:
-#   /usr/share/havn/mcp-servers/havn-semantic
+# Installs, once on the host, for all lanting agents on it:
+#   /usr/share/lanting/mcp-servers/lanting-semantic
 #                     the MCP server, a static binary of this repository's
 #                     release (or one given with --binary)
-#   /usr/share/havn/semantic/model-<revision>
+#   /usr/share/lanting/semantic/model-<revision>
 #                     multilingual-e5-small (MIT), pinned to one revision,
 #                     each file checked against its SHA-256;
-#                     /usr/share/havn/semantic/model is a link to it
+#                     /usr/share/lanting/semantic/model is a link to it
 # Agents see /usr read-only, so no mount is needed. Every download is over
 # HTTPS and checked before it is used; each piece is made complete beside
 # its place and renamed into it. Idempotent: re-running keeps what matches.
@@ -17,10 +17,10 @@
 # Usage: sudo ./setup.sh [--version vX.Y.Z] [--binary <path>]
 set -euo pipefail
 
-VERSION="v0.1.0"
+VERSION="v0.2.0"
 BINARY=""
-SHARE="${HAVN_PACK_SHARE:-/usr/share/havn}"
-REPO="amplimit/havn-pack-semantic"
+SHARE="${LANTING_PACK_SHARE:-/usr/share/lanting}"
+REPO="amplimit/lanting-pack-semantic"
 
 # The pinned model: intfloat/multilingual-e5-small at this revision.
 MODEL_REVISION="614241f622f53c4eeff9890bdc4f31cfecc418b3"
@@ -95,17 +95,17 @@ check() {
 # beside it, which tells a download cut short or garbled, not a release
 # replaced; the model files are pinned here.
 if [ -n "$BINARY" ]; then
-    cp "$BINARY" "$WORK/havn-semantic"
+    cp "$BINARY" "$WORK/lanting-semantic"
 else
-    asset="havn-semantic-$TARGET.tar.gz"
+    asset="lanting-semantic-$TARGET.tar.gz"
     base="https://github.com/$REPO/releases/download/$VERSION"
     fetch "$base/$asset" "$WORK/$asset"
     fetch "$base/$asset.sha256" "$WORK/$asset.sha256"
     check "$WORK/$asset" "$(cut -d' ' -f1 "$WORK/$asset.sha256")"
-    tar -xzf "$WORK/$asset" -C "$WORK" havn-semantic
+    tar -xzf "$WORK/$asset" -C "$WORK" lanting-semantic
 fi
-chmod 0755 "$WORK/havn-semantic"
-"$WORK/havn-semantic" --version >/dev/null || { err "the binary does not run here"; exit 7; }
+chmod 0755 "$WORK/lanting-semantic"
+"$WORK/lanting-semantic" --version >/dev/null || { err "the binary does not run here"; exit 7; }
 
 # The model, unless this revision is installed whole.
 model_dir="$SHARE/semantic/model-${MODEL_REVISION:0:12}"
@@ -142,8 +142,8 @@ else
     mv "$WORK/model" "$model_dir"
     log "installed the model: $model_dir"
 fi
-mv "$WORK/havn-semantic" "$SHARE/mcp-servers/havn-semantic"
-log "installed $("$SHARE/mcp-servers/havn-semantic" --version): $SHARE/mcp-servers/havn-semantic"
+mv "$WORK/lanting-semantic" "$SHARE/mcp-servers/lanting-semantic"
+log "installed $("$SHARE/mcp-servers/lanting-semantic" --version): $SHARE/mcp-servers/lanting-semantic"
 ln -sfn "$(basename "$model_dir")" "$WORK/model-link"
 mv -T "$WORK/model-link" "$SHARE/semantic/model"
 # Models of earlier revisions: an index made with one is made again.
@@ -159,8 +159,8 @@ cat <<EOF
 Done. To use it, in an agent's own MCP settings (the dashboard's MCP
 section, or its policy), with can_use_mcp on:
 
-  "semantic-files": { "binary": "havn-semantic", "args": ["workspace"] }
-  "semantic-chats": { "binary": "havn-semantic", "args": ["chats"], "chats": true }
+  "semantic-files": { "binary": "lanting-semantic", "args": ["workspace"] }
+  "semantic-chats": { "binary": "lanting-semantic", "args": ["chats"], "chats": true }
 
 then restart the agent. See README.md for what each does and what it costs.
 EOF
